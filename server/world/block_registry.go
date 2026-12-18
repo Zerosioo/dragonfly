@@ -1,12 +1,12 @@
 package world
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math"
 	"math/bits"
 	"slices"
-	"sort"
 	"sync"
 
 	"github.com/brentp/intintmap"
@@ -21,7 +21,7 @@ import (
 // create a new registry using `NewBlockRegistry()` and pass it through config instead of mutating this value.
 var DefaultBlockRegistry = &BasicBlockRegistry{
 	blockProperties: make(map[string]map[string]any),
-	stateRuntimeIDs: make(map[stateHash]uint32),
+	stateRuntimeIDs: make(map[stateKey]uint32),
 	customBlocks:    make(map[string]CustomBlock),
 }
 
@@ -121,8 +121,9 @@ type BasicBlockRegistry struct {
 	networkhashToRids map[uint32]uint32
 	ridsToNetworkhash []uint32
 
-	// stateRuntimeIDs holds a map for looking up the runtime ID of a block by the stateHash it produces.
-	stateRuntimeIDs map[stateHash]uint32
+	// stateRuntimeIDs holds a map for looking up the runtime ID of a block by the stateKey it produces.
+	stateRuntimeIDs map[stateKey]uint32
+	stateCollisions map[stateHash]uint32
 
 	blockProperties map[string]map[string]any
 	// blocks holds a list of all registered Blocks indexed by their runtime ID. Blocks that were not explicitly
@@ -225,7 +226,7 @@ func (br *BasicBlockRegistry) Clone() *BasicBlockRegistry {
 
 	br2 := &BasicBlockRegistry{
 		blockProperties: make(map[string]map[string]any, len(br.blockProperties)),
-		stateRuntimeIDs: make(map[stateHash]uint32, len(br.stateRuntimeIDs)),
+		stateRuntimeIDs: make(map[stateKey]uint32, len(br.stateRuntimeIDs)),
 		customBlocks:    make(map[string]CustomBlock, len(br.customBlocks)),
 		finalized:       br.finalized,
 		bitSize:         br.bitSize,
@@ -236,6 +237,9 @@ func (br *BasicBlockRegistry) Clone() *BasicBlockRegistry {
 		br2.blockProperties[k] = maps.Clone(v)
 	}
 	maps.Copy(br2.stateRuntimeIDs, br.stateRuntimeIDs)
+	if len(br.stateCollisions) > 0 {
+		br2.stateCollisions = maps.Clone(br.stateCollisions)
+	}
 	maps.Copy(br2.customBlocks, br.customBlocks)
 
 	br2.blocks = make([]Block, len(br.blocks))
@@ -287,7 +291,7 @@ func (br *BasicBlockRegistry) RegisterBlock(b Block) {
 	if _, ok := b.(CustomBlock); ok {
 		br.registerBlockStateLocked(BlockState{Name: name, Properties: properties})
 	}
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]
+	rid, ok := br.lookupStateRuntimeID(name, properties)
 	if !ok {
 		// We assume all blocks must have all their states registered beforehand. Vanilla blocks will have
 		// this done through registering of all states present in the block_states.nbt file.
@@ -317,16 +321,43 @@ func (br *BasicBlockRegistry) registerBlockStateLocked(s BlockState) {
 	if br.finalized {
 		panic("BlockRegistry.RegisterBlockState called on finalized BlockRegistry")
 	}
-	h := stateHash{name: s.Name, properties: hashProperties(s.Properties)}
-	if _, ok := br.stateRuntimeIDs[h]; ok {
-		panic(fmt.Sprintf("cannot register the same state twice (%+v)", s))
+	k := stateKeyFor(s.Name, s.Properties)
+	if existingRID, ok := br.stateRuntimeIDs[k]; ok {
+		if existingName, existingProps := br.blocks[existingRID].EncodeBlock(); existingName == s.Name && propsEqual(existingProps, s.Properties) {
+			panic(fmt.Sprintf("cannot register the same state twice (%+v)", s))
+		}
+		sh := stateHash{name: s.Name, properties: hashProperties(s.Properties)}
+		if br.stateCollisions != nil {
+			if _, dup := br.stateCollisions[sh]; dup {
+				panic(fmt.Sprintf("cannot register the same state twice (%+v)", s))
+			}
+		} else {
+			br.stateCollisions = make(map[stateHash]uint32)
+		}
+		if _, ok := br.blockProperties[s.Name]; !ok {
+			br.blockProperties[s.Name] = s.Properties
+		}
+		rid := uint32(len(br.blocks))
+		br.blocks = append(br.blocks, unknownBlock{BlockState: s})
+		br.stateCollisions[sh] = rid
+		return
 	}
 	if _, ok := br.blockProperties[s.Name]; !ok {
 		br.blockProperties[s.Name] = s.Properties
 	}
 	rid := uint32(len(br.blocks))
 	br.blocks = append(br.blocks, unknownBlock{BlockState: s})
-	br.stateRuntimeIDs[h] = rid
+	br.stateRuntimeIDs[k] = rid
+}
+
+func (br *BasicBlockRegistry) lookupStateRuntimeID(name string, properties map[string]any) (uint32, bool) {
+	if br.stateCollisions != nil {
+		if rid, ok := br.stateCollisions[stateHash{name: name, properties: hashProperties(properties)}]; ok {
+			return rid, true
+		}
+	}
+	rid, ok := br.stateRuntimeIDs[stateKeyFor(name, properties)]
+	return rid, ok
 }
 
 func (br *BasicBlockRegistry) Finalize() {
@@ -340,42 +371,67 @@ func (br *BasicBlockRegistry) Finalize() {
 	}
 
 	br.bitSize = bits.Len64(uint64(len(br.blocks)))
-	sort.SliceStable(br.blocks, func(i, j int) bool {
-		var nameOne string
-		if b1, ok := br.blocks[i].(unknownBlock); ok {
-			nameOne = b1.Name
+
+	type blockSortEntry struct {
+		nameHash uint64
+		block    Block
+		name     string
+		props    map[string]any
+	}
+	entries := make([]blockSortEntry, len(br.blocks))
+	for i, b := range br.blocks {
+		var name string
+		var props map[string]any
+		if u, ok := b.(unknownBlock); ok {
+			name, props = u.Name, u.Properties
 		} else {
-			nameOne, _ = br.blocks[i].EncodeBlock()
+			name, props = b.EncodeBlock()
 		}
-		var nameTwo string
-		if b2, ok := br.blocks[j].(unknownBlock); ok {
-			nameTwo = b2.Name
-		} else {
-			nameTwo, _ = br.blocks[j].EncodeBlock()
+		entries[i] = blockSortEntry{
+			nameHash: fnv1.HashString64(name),
+			block:    b,
+			name:     name,
+			props:    props,
 		}
-		return fnv1.HashString64(nameOne) < fnv1.HashString64(nameTwo)
+	}
+	slices.SortStableFunc(entries, func(a, b blockSortEntry) int {
+		return cmp.Compare(a.nameHash, b.nameHash)
 	})
 
-	br.blockInfos = make([]blockInfo, len(br.blocks))
-	br.hashes = intintmap.New(len(br.blocks), 0.999)
-	br.networkhashToRids = make(map[uint32]uint32, len(br.blocks))
-	br.ridsToNetworkhash = make([]uint32, len(br.blocks))
-	br.stateRuntimeIDs = make(map[stateHash]uint32, len(br.blocks))
+	br.blockInfos = make([]blockInfo, len(entries))
+	br.hashes = intintmap.New(len(entries), 0.999)
+	br.networkhashToRids = make(map[uint32]uint32, len(entries))
+	br.ridsToNetworkhash = make([]uint32, len(entries))
+	br.stateRuntimeIDs = make(map[stateKey]uint32, len(entries))
+	br.stateCollisions = nil
 	networkHashScratch := make([]byte, 0, 0xff)
 	foundAir := false
 
-	for idx, b := range br.blocks {
+	for idx, entry := range entries {
 		rid := uint32(idx)
-		name, properties := b.EncodeBlock()
-		h := stateHash{name: name, properties: hashProperties(properties)}
+		b, name, properties := entry.block, entry.name, entry.props
+		br.blocks[idx] = b
+
 		if name == "minecraft:air" {
 			br.airRID = rid
 			foundAir = true
 		}
-		if _, ok := br.stateRuntimeIDs[h]; ok {
-			panic(fmt.Sprintf("cannot register the same state twice (%s %+v)", name, properties))
+
+		k := stateKeyFor(name, properties)
+		if existingRID, ok := br.stateRuntimeIDs[k]; ok {
+			if existingName, existingProps := br.blocks[existingRID].EncodeBlock(); existingName == name && propsEqual(existingProps, properties) {
+				panic(fmt.Sprintf("cannot register the same state twice (%s %+v)", name, properties))
+			}
+			sh := stateHash{name: name, properties: hashProperties(properties)}
+			if br.stateCollisions == nil {
+				br.stateCollisions = make(map[stateHash]uint32)
+			} else if _, dup := br.stateCollisions[sh]; dup {
+				panic(fmt.Sprintf("cannot register the same state twice (%s %+v)", name, properties))
+			}
+			br.stateCollisions[sh] = rid
+		} else {
+			br.stateRuntimeIDs[k] = rid
 		}
-		br.stateRuntimeIDs[h] = rid
 
 		var info blockInfo
 		// Default to fully opaque. Blocks that implement lightDiffuser may override this (e.g., air -> 0, leaves -> 1-14).
@@ -410,7 +466,7 @@ func (br *BasicBlockRegistry) Finalize() {
 		var netHash uint32
 		netHash, networkHashScratch = networkBlockHash(name, properties, networkHashScratch)
 		if other, ok := br.networkhashToRids[netHash]; ok {
-			otherName, otherProperties := br.blocks[other].EncodeBlock()
+			otherName, otherProperties := entries[other].name, entries[other].props
 			panic(fmt.Sprintf("network block hash collision for (%s %+v) and (%s %+v)", name, properties, otherName, otherProperties))
 		}
 		br.networkhashToRids[netHash] = rid
@@ -447,11 +503,10 @@ func (br *BasicBlockRegistry) StateToRuntimeID(name string, properties map[strin
 	if !br.finalized {
 		panic("BlockRegistry.StateToRuntimeID called on non finalized BlockRegistry")
 	}
-	if rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]; ok {
+	if rid, ok := br.lookupStateRuntimeID(name, properties); ok {
 		return rid, true
 	}
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(br.blockProperties[name])}]
-	return rid, ok
+	return br.lookupStateRuntimeID(name, br.blockProperties[name])
 }
 
 // DefaultProperties returns the properties of the default state of the block
@@ -504,7 +559,7 @@ func (br *BasicBlockRegistry) BlockByRuntimeIDOrAir(rid uint32) Block {
 // Block.EncodeBlock method and looking it up in the stateRuntimeIDs map.
 func (br *BasicBlockRegistry) slowBlockRuntimeID(b Block) uint32 {
 	name, properties := b.EncodeBlock()
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]
+	rid, ok := br.lookupStateRuntimeID(name, properties)
 	if !ok {
 		panic(fmt.Sprintf("cannot find block by (name + properties): %#v", b))
 	}
@@ -529,7 +584,7 @@ func (br *BasicBlockRegistry) BlockByName(name string, properties map[string]any
 	if !br.finalized {
 		panic("BlockRegistry.BlockByName called on non finalized BlockRegistry")
 	}
-	rid, ok := br.stateRuntimeIDs[stateHash{name: name, properties: hashProperties(properties)}]
+	rid, ok := br.lookupStateRuntimeID(name, properties)
 	if !ok {
 		return nil, false
 	}

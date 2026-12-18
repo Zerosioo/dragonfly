@@ -33,7 +33,7 @@ func (s *Session) SendCommandOutput(output *cmd.Output, l language.Tag) {
 	}
 
 	s.writePacket(&packet.CommandOutput{
-		CommandOrigin:  s.handlers[packet.IDCommandRequest].(*CommandRequestHandler).origin,
+		CommandOrigin:  s.cmdHandler.origin,
 		OutputType:     packet.CommandOutputTypeAllOutput,
 		SuccessCount:   uint32(output.MessageCount()),
 		OutputMessages: messages,

@@ -26,6 +26,15 @@ func Recipes() []Recipe {
 	return slices.Clone(recipes)
 }
 
+// recipesList returns the underlying recipe slice for read-only internal consumers.
+//
+// noinspection GoUnusedFunction
+//
+//lint:ignore U1000 Used via go:linkname from server/session.
+func recipesList() []Recipe {
+	return recipes
+}
+
 // DynamicRecipes returns each dynamic recipe in a slice.
 func DynamicRecipes() []DynamicRecipe {
 	return slices.Clone(dynamicRecipes)

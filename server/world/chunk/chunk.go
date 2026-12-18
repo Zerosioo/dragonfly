@@ -23,8 +23,9 @@ type Chunk struct {
 	// than CurrentBlockVersion or lacking properties that were filled in while
 	// decoding it.
 	legacyStates bool
-	// heightMap is the height map of the chunk.
-	heightMap HeightMap
+	// heightMap is the height map of the chunk, backed by heightMapBuf.
+	heightMap    HeightMap
+	heightMapBuf [256]int16
 	// sub holds all sub chunks part of the chunk. The pointers held by the array are nil if no sub chunk is
 	// allocated at the indices.
 	sub []*SubChunk
@@ -36,21 +37,24 @@ type Chunk struct {
 // The BlockRegistry passed must be finalized and must correspond to the runtime IDs used in the chunk's storages.
 func New(br BlockRegistry, r cube.Range) *Chunk {
 	n := (r.Height() >> 4) + 1
+	subBacking := make([]SubChunk, n)
 	sub, biomes := make([]*SubChunk, n), make([]*PalettedStorage, n)
 	air := br.AirRuntimeID()
 	for i := 0; i < n; i++ {
-		sub[i] = NewSubChunk(air)
-		biomes[i] = emptyStorage(0)
+		subBacking[i].air = air
+		sub[i] = &subBacking[i]
+		biomes[i] = sharedZeroBiome
 	}
-	return &Chunk{
+	c := &Chunk{
 		r:                    r,
 		br:                   br,
 		air:                  air,
 		sub:                  sub,
 		biomes:               biomes,
 		recalculateHeightMap: true,
-		heightMap:            make(HeightMap, 256),
 	}
+	c.heightMap = c.heightMapBuf[:]
+	return c
 }
 
 // Clone returns an independent copy of the Chunk.
@@ -61,15 +65,30 @@ func (chunk *Chunk) Clone() *Chunk {
 		air:                  chunk.air,
 		recalculateHeightMap: chunk.recalculateHeightMap,
 		legacyStates:         chunk.legacyStates,
-		heightMap:            slices.Clone(chunk.heightMap),
+		heightMapBuf:         chunk.heightMapBuf,
 		sub:                  make([]*SubChunk, len(chunk.sub)),
 		biomes:               make([]*PalettedStorage, len(chunk.biomes)),
 	}
+	clone.heightMap = clone.heightMapBuf[:]
+	subBacking := make([]SubChunk, len(chunk.sub))
 	for i, sub := range chunk.sub {
-		clone.sub[i] = sub.Clone()
+		subBacking[i] = SubChunk{
+			air:        sub.air,
+			storages:   make([]*PalettedStorage, len(sub.storages)),
+			blockLight: cloneLight(sub.blockLight),
+			skyLight:   cloneLight(sub.skyLight),
+		}
+		for j, storage := range sub.storages {
+			subBacking[i].storages[j] = storage.Clone()
+		}
+		clone.sub[i] = &subBacking[i]
 	}
 	for i, biomes := range chunk.biomes {
-		clone.biomes[i] = biomes.Clone()
+		if biomes.shared {
+			clone.biomes[i] = biomes
+		} else {
+			clone.biomes[i] = biomes.Clone()
+		}
 	}
 	return clone
 }
@@ -151,7 +170,125 @@ func (chunk *Chunk) Biome(x uint8, y int16, z uint8) uint32 {
 
 // SetBiome sets the biome ID at a specific column in the chunk.
 func (chunk *Chunk) SetBiome(x uint8, y int16, z uint8, biome uint32) {
-	chunk.biomes[chunk.SubIndex(y)].Set(x, uint8(y), z, biome)
+	idx := chunk.SubIndex(y)
+	s := chunk.biomes[idx]
+	if s.shared {
+		if s.bitsPerIndex == 0 && s.palette.values[0] == biome {
+			return
+		}
+		s = s.Clone()
+		chunk.biomes[idx] = s
+	}
+	s.Set(x, uint8(y), z, biome)
+}
+
+// FillFlat fills the chunk's flat block layers (ordered top-to-bottom as in generator.Flat)
+// and uniform biome ID across [min, min+max] without per-voxel palette lookups or biome storage bloat.
+func (chunk *Chunk) FillFlat(layers []uint32, biome uint32) {
+	minY, maxY := int16(chunk.r[0]), int16(chunk.r[1])
+	limitY := minY + maxY
+	if limitY > maxY {
+		limitY = maxY
+	}
+	for index := range chunk.sub {
+		subMin := chunk.SubY(int16(index))
+		subMax := subMin + 15
+		if subMin >= minY && subMax <= limitY {
+			chunk.biomes[index] = sharedBiomeStorage(biome)
+		} else if subMin <= limitY {
+			s := chunk.biomes[index]
+			if !s.shared || s.bitsPerIndex != 0 || s.palette.values[0] != biome {
+				for x := uint8(0); x < 16; x++ {
+					for z := uint8(0); z < 16; z++ {
+						for y := subMin; y <= subMax && y <= limitY; y++ {
+							if y >= minY {
+								chunk.SetBiome(x, y, z, biome)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	n := int16(len(layers))
+	if n == 0 {
+		return
+	}
+	maxBlockY := minY + n - 1
+	if maxBlockY > limitY {
+		maxBlockY = limitY
+	}
+	if maxBlockY < minY {
+		return
+	}
+	maxSub := int(chunk.SubIndex(maxBlockY))
+	for subIdx := 0; subIdx <= maxSub; subIdx++ {
+		subMin := chunk.SubY(int16(subIdx))
+		var rowRID [16]uint32
+		hasNonAir := false
+		hasAir := false
+		for ly := int16(0); ly < 16; ly++ {
+			wy := subMin + ly
+			relY := wy - minY
+			rid := chunk.air
+			if relY >= 0 && relY < n && relY <= maxY {
+				rid = layers[n-relY-1]
+			}
+			rowRID[ly] = rid
+			if rid != chunk.air {
+				hasNonAir = true
+			} else {
+				hasAir = true
+			}
+		}
+		if !hasNonAir {
+			continue
+		}
+		var paletteVals [17]uint32
+		paletteLen := 0
+		if hasAir {
+			paletteVals[0] = chunk.air
+			paletteLen = 1
+		}
+		var rowIdx [16]uint16
+		for ly := range 16 {
+			rid := rowRID[ly]
+			pi := -1
+			for j := range paletteLen {
+				if paletteVals[j] == rid {
+					pi = j
+					break
+				}
+			}
+			if pi == -1 {
+				pi = paletteLen
+				paletteVals[paletteLen] = rid
+				paletteLen++
+			}
+			rowIdx[ly] = uint16(pi)
+		}
+		size := paletteSizeFor(paletteLen)
+		vals := make([]uint32, paletteLen)
+		copy(vals, paletteVals[:paletteLen])
+		storage := newPalettedStorage(make([]uint32, size.uint32s()), newPalette(size, vals))
+		if size != 0 {
+			for x := byte(0); x < 16; x++ {
+				for z := byte(0); z < 16; z++ {
+					for ly := byte(0); ly < 16; ly++ {
+						storage.setPaletteIndex(x, ly, z, rowIdx[ly])
+					}
+				}
+			}
+		}
+		sub := chunk.sub[subIdx]
+		if len(sub.storages) == 0 {
+			sub.storages = []*PalettedStorage{storage}
+		} else {
+			sub.storages[0] = storage
+		}
+		chunk.recalculateHeightMap = true
+	}
 }
 
 // SetBiomeSection replaces the biomes of the 16x16x16 section containing block height y.
@@ -265,14 +402,76 @@ func (chunk *Chunk) HighestBlock(x, z uint8) int16 {
 // HeightMap returns the height map of the chunk. If the chunk is edited, the height map will be recalculated on the
 // next call to this function.
 func (chunk *Chunk) HeightMap() HeightMap {
-	if chunk.recalculateHeightMap {
-		for x := uint8(0); x < 16; x++ {
-			for z := uint8(0); z < 16; z++ {
-				chunk.heightMap.Set(x, z, chunk.highestLightBlocker(x, z, true))
+	if !chunk.recalculateHeightMap {
+		return chunk.heightMap
+	}
+	minY := int16(chunk.r[0])
+	var done [256]bool
+	remaining := 256
+	var opaqueBuf [64]bool
+
+	for index := int16(len(chunk.sub) - 1); index >= 0 && remaining > 0; index-- {
+		sub := chunk.sub[index]
+		if sub.Empty() {
+			continue
+		}
+		st := sub.storages[0]
+		vals := st.palette.values
+		var opaque []bool
+		if len(vals) <= len(opaqueBuf) {
+			opaque = opaqueBuf[:len(vals)]
+		} else {
+			opaque = make([]bool, len(vals))
+		}
+		anyOpaque := false
+		for pi, rid := range vals {
+			isOpaque := chunk.br.FilteringBlock(rid) == 15
+			opaque[pi] = isOpaque
+			if isOpaque {
+				anyOpaque = true
 			}
 		}
-		chunk.recalculateHeightMap = false
+		if !anyOpaque {
+			continue
+		}
+		subYPlusOne := chunk.SubY(index) + 1
+		if st.bitsPerIndex == 0 {
+			topY := int16(15) + subYPlusOne
+			for ci := range 256 {
+				if !done[ci] {
+					chunk.heightMap[ci] = topY
+					done[ci] = true
+				}
+			}
+			remaining = 0
+			break
+		}
+		for x := uint8(0); x < 16; x++ {
+			colBase := uint16(x) << 4
+			for z := uint8(0); z < 16; z++ {
+				ci := colBase | uint16(z)
+				if done[ci] {
+					continue
+				}
+				for y := 15; y >= 0; y-- {
+					if opaque[st.paletteIndex(x, uint8(y), z)] {
+						chunk.heightMap[ci] = int16(y) + subYPlusOne
+						done[ci] = true
+						remaining--
+						break
+					}
+				}
+			}
+		}
 	}
+	if remaining > 0 {
+		for ci := range 256 {
+			if !done[ci] {
+				chunk.heightMap[ci] = minY
+			}
+		}
+	}
+	chunk.recalculateHeightMap = false
 	return chunk.heightMap
 }
 

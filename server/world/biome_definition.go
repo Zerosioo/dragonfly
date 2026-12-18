@@ -3,6 +3,7 @@ package world
 import (
 	"encoding/binary"
 	"slices"
+	"sync"
 
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 )
@@ -10,6 +11,12 @@ import (
 var (
 	// maxVanillaBiomeID is the highest ID used by vanilla biomes.
 	maxVanillaBiomeID int
+
+	biomeDefCacheMu         sync.RWMutex
+	cachedBiomeCount        int
+	cachedBiomeMaxVanillaID int
+	cachedBiomeDefs         []protocol.BiomeDefinition
+	cachedBiomeStrings      []string
 )
 
 // finaliseBiomeRegistry is called after all vanilla biomes have been registered.
@@ -28,9 +35,23 @@ func finaliseBiomeRegistry() {
 
 // BiomeDefinitions returns the list of biome definitions along with the associated StringList.
 func BiomeDefinitions() ([]protocol.BiomeDefinition, []string) {
+	biomeDefCacheMu.RLock()
+	if cachedBiomeDefs != nil && cachedBiomeCount == len(biomes) && cachedBiomeMaxVanillaID == maxVanillaBiomeID {
+		defs, strs := cachedBiomeDefs, cachedBiomeStrings
+		biomeDefCacheMu.RUnlock()
+		return defs, strs
+	}
+	biomeDefCacheMu.RUnlock()
+
+	biomeDefCacheMu.Lock()
+	defer biomeDefCacheMu.Unlock()
+	if cachedBiomeDefs != nil && cachedBiomeCount == len(biomes) && cachedBiomeMaxVanillaID == maxVanillaBiomeID {
+		return cachedBiomeDefs, cachedBiomeStrings
+	}
+
 	var (
 		internedStrings     []string
-		internedStringIndex = make(map[string]int)
+		internedStringIndex = make(map[string]int, len(biomes))
 	)
 
 	intern := func(s string) int {
@@ -87,6 +108,11 @@ func BiomeDefinitions() ([]protocol.BiomeDefinition, []string) {
 
 		encodedBiomes = append(encodedBiomes, def)
 	}
+
+	cachedBiomeCount = len(biomes)
+	cachedBiomeMaxVanillaID = maxVanillaBiomeID
+	cachedBiomeDefs = encodedBiomes
+	cachedBiomeStrings = internedStrings
 
 	return encodedBiomes, internedStrings
 }

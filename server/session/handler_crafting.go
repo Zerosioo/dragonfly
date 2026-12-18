@@ -14,7 +14,7 @@ import (
 
 // handleCraft handles the CraftRecipe request action.
 func (h *ItemStackRequestHandler) handleCraft(a *protocol.CraftRecipeStackRequestAction, s *Session, tx *world.Tx) error {
-	craft, ok := s.recipes[a.RecipeNetworkID]
+	craft, ok := s.recipe(a.RecipeNetworkID)
 	if !ok {
 		// Try dynamic recipes if no static recipe matches
 		return h.tryDynamicCraft(s, tx, int(a.NumberOfCrafts))
@@ -69,7 +69,7 @@ func (h *ItemStackRequestHandler) handleCraft(a *protocol.CraftRecipeStackReques
 
 // handleAutoCraft handles the AutoCraftRecipe request action.
 func (h *ItemStackRequestHandler) handleAutoCraft(a *protocol.AutoCraftRecipeStackRequestAction, s *Session, tx *world.Tx) error {
-	craft, ok := s.recipes[a.RecipeNetworkID]
+	craft, ok := s.recipe(a.RecipeNetworkID)
 	if !ok {
 		// Try dynamic recipes if no static recipe matches
 		return h.tryDynamicCraft(s, tx, int(a.NumberOfCrafts))

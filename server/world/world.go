@@ -64,6 +64,8 @@ type World struct {
 	// chunks holds a cache of chunks currently loaded. These chunks are cleared
 	// from this map after some time of not being used.
 	chunks        map[ChunkPos]*Column
+	lastChunkPos  ChunkPos
+	lastChunk     *Column
 	chunkRequests map[ChunkPos]*chunkRequest
 	chunkWorkers  *chunkWorkerPool
 
@@ -81,6 +83,11 @@ type World struct {
 	scheduledUpdates *scheduledTickQueue
 	redstone         *redstoneEngine
 	neighbourUpdates []neighbourUpdate
+
+	// Reusable scratch slices owned by the world transaction goroutine.
+	tickLoaded        []ChunkPos
+	tickBlockEntities []cube.Pos
+	tickRandomBlocks  []cube.Pos
 
 	viewerMu sync.Mutex
 	viewers  map[*Loader]Viewer
@@ -223,7 +230,7 @@ func (w *World) blockLoaded(pos cube.Pos) (Block, bool) {
 	if pos.OutOfBounds(w.ra) {
 		return w.conf.Blocks.Air(), false
 	}
-	c, ok := w.chunks[chunkPosFromBlockPos(pos)]
+	c, ok := w.loadedChunk(chunkPosFromBlockPos(pos))
 	if !ok {
 		return w.conf.Blocks.Air(), false
 	}
@@ -397,7 +404,16 @@ func (tx *Tx) setBlock(pos cube.Pos, b Block, opts *SetOpts) {
 		delete(c.BlockEntities, pos)
 	}
 
-	viewers := slices.Clone(c.viewers)
+	var viewerBuf [8]Viewer
+	var viewers []Viewer
+	if n := len(c.viewers); n == 0 {
+		viewers = nil
+	} else if n <= len(viewerBuf) {
+		viewers = viewerBuf[:n]
+		copy(viewers, c.viewers)
+	} else {
+		viewers = slices.Clone(c.viewers)
+	}
 
 	if !opts.DisableLiquidDisplacement {
 		var secondLayer Block
@@ -930,10 +946,14 @@ func (w *World) entitiesWithin(tx *Tx, box cube.BBox) iter.Seq[Entity] {
 					// The chunk wasn't loaded, so there are no entities here.
 					continue
 				}
-				for _, handle := range slices.Clone(c.Entities) {
-					if !box.Vec3Within(handle.data.Pos) {
-						continue
+				var stackBuf [16]*EntityHandle
+				matched := stackBuf[:0]
+				for _, handle := range c.Entities {
+					if box.Vec3Within(handle.data.Pos) {
+						matched = append(matched, handle)
 					}
+				}
+				for _, handle := range matched {
 					ent, ok := handle.Entity(tx)
 					if ok && !yield(ent) {
 						return
@@ -1229,6 +1249,9 @@ func (w *World) closeChunk(tx *Tx, pos ChunkPos, c *Column) {
 		_ = e.mustEntity(tx).Close()
 	}
 	clear(c.Entities)
+	if w.lastChunk == c || w.lastChunkPos == pos {
+		w.lastChunk = nil
+	}
 	delete(w.chunks, pos)
 }
 
@@ -1386,7 +1409,13 @@ func showEntity(e Entity, viewer Viewer) {
 
 // loadedChunk returns chunk & true only if chunk at position passed is loaded.
 func (w *World) loadedChunk(pos ChunkPos) (*Column, bool) {
+	if w.lastChunk != nil && w.lastChunkPos == pos {
+		return w.lastChunk, true
+	}
 	c, ok := w.chunks[pos]
+	if ok {
+		w.lastChunkPos, w.lastChunk = pos, c
+	}
 	return c, ok
 }
 
@@ -1396,8 +1425,12 @@ func (w *World) loadedChunk(pos ChunkPos) (*Column, bool) {
 // calculated before they are returned.
 func (tx *Tx) chunk(pos ChunkPos) *Column {
 	w := tx.World()
+	if w.lastChunk != nil && w.lastChunkPos == pos {
+		return w.lastChunk
+	}
 	c, ok := w.chunks[pos]
 	if ok {
+		w.lastChunkPos, w.lastChunk = pos, c
 		return c
 	}
 	c, ok = w.chunkFromAsyncPool(tx, pos)
@@ -1426,7 +1459,9 @@ func (w *World) loadChunk(pos ChunkPos) (*chunk.Column, error) {
 		w.conf.Generator.GenerateChunk(pos, ch)
 		column = &chunk.Column{Chunk: ch}
 	}
-	chunk.LightArea([]*chunk.Chunk{column.Chunk}, int(pos[0]), int(pos[1])).Fill()
+	var single [1]*chunk.Chunk
+	single[0] = column.Chunk
+	chunk.LightArea(single[:], int(pos[0]), int(pos[1])).Fill()
 	return column, nil
 }
 
@@ -1508,7 +1543,8 @@ func (w *World) calculateLight(centre ChunkPos) {
 // spreadLight spreads the light from the chunk passed at the position passed
 // to all neighbours if each of them is loaded.
 func (w *World) spreadLight(pos ChunkPos) {
-	c := make([]*chunk.Chunk, 0, 9)
+	var buf [9]*chunk.Chunk
+	c := buf[:0]
 	for z := int32(-1); z <= 1; z++ {
 		for x := int32(-1); x <= 1; x++ {
 			neighbour, ok := w.chunks[ChunkPos{pos[0] + x, pos[1] + z}]

@@ -7,7 +7,9 @@ import (
 	"maps"
 	"math"
 	"net"
+	"reflect"
 	"slices"
+	"sync"
 	"time"
 	_ "unsafe" // Imported for compiler directives.
 
@@ -39,6 +41,9 @@ func (s *Session) StopShowingEntity(e world.Entity) {
 	s.entityMutex.Lock()
 	_, ok := s.hiddenEntities[e.H().UUID()]
 	if !ok {
+		if s.hiddenEntities == nil {
+			s.hiddenEntities = make(map[uuid.UUID]struct{})
+		}
 		s.hiddenEntities[e.H().UUID()] = struct{}{}
 	}
 	s.entityMutex.Unlock()
@@ -110,8 +115,97 @@ func (s *Session) sendBiomes() {
 	})
 }
 
+type cachedRecipeEntry struct {
+	br      world.BlockRegistry
+	count   int
+	pkt     *packet.CraftingData
+	recipes []recipe.Recipe
+}
+
+var recipeCache struct {
+	mu      sync.RWMutex
+	defLen  int
+	defPkt  *packet.CraftingData
+	defList []recipe.Recipe
+	extra   []cachedRecipeEntry
+}
+
+func (s *Session) recipe(networkID uint32) (recipe.Recipe, bool) {
+	if networkID == 0 {
+		return nil, false
+	}
+	i := int(networkID - 1)
+	if i >= len(s.recipes) {
+		return nil, false
+	}
+	r := s.recipes[i]
+	return r, r != nil
+}
+
 // sendRecipes sends the current crafting recipes to the session.
 func (s *Session) sendRecipes() {
+	list := recipe_list()
+	count := len(list)
+	isDefault := s.br == world.DefaultBlockRegistry
+
+	recipeCache.mu.RLock()
+	if isDefault {
+		if recipeCache.defPkt != nil && recipeCache.defLen == count {
+			pkt, recs := recipeCache.defPkt, recipeCache.defList
+			recipeCache.mu.RUnlock()
+			s.recipes = recs
+			s.writePacket(pkt)
+			return
+		}
+	} else if s.br != nil && reflect.TypeOf(s.br).Comparable() {
+		for _, entry := range recipeCache.extra {
+			if entry.br == s.br && entry.count == count {
+				pkt, recs := entry.pkt, entry.recipes
+				recipeCache.mu.RUnlock()
+				s.recipes = recs
+				s.writePacket(pkt)
+				return
+			}
+		}
+	}
+	recipeCache.mu.RUnlock()
+
+	pkt, recs := buildRecipes(s.br, list)
+
+	recipeCache.mu.Lock()
+	if isDefault {
+		if recipeCache.defPkt == nil || recipeCache.defLen != count {
+			recipeCache.defLen = count
+			recipeCache.defPkt = pkt
+			recipeCache.defList = recs
+		} else {
+			pkt, recs = recipeCache.defPkt, recipeCache.defList
+		}
+	} else if s.br != nil && reflect.TypeOf(s.br).Comparable() && len(recipeCache.extra) < 16 {
+		found := false
+		for _, entry := range recipeCache.extra {
+			if entry.br == s.br && entry.count == count {
+				pkt, recs = entry.pkt, entry.recipes
+				found = true
+				break
+			}
+		}
+		if !found {
+			recipeCache.extra = append(recipeCache.extra, cachedRecipeEntry{
+				br:      s.br,
+				count:   count,
+				pkt:     pkt,
+				recipes: recs,
+			})
+		}
+	}
+	recipeCache.mu.Unlock()
+
+	s.recipes = recs
+	s.writePacket(pkt)
+}
+
+func buildRecipes(br world.BlockRegistry, list []recipe.Recipe) (*packet.CraftingData, []recipe.Recipe) {
 	var (
 		shapedRecipes            []protocol.ShapedRecipe
 		shapelessRecipes         []protocol.ShapelessRecipe
@@ -122,18 +216,19 @@ func (s *Session) sendRecipes() {
 		potionRecipes            []protocol.PotionRecipe
 		potionContainerChange    []protocol.PotionContainerChangeRecipe
 	)
+	recs := make([]recipe.Recipe, len(list))
 
-	for index, i := range recipe.Recipes() {
+	for index, i := range list {
 		networkID := uint32(index) + 1
-		s.recipes[networkID] = i
+		recs[index] = i
 
 		switch i := i.(type) {
 		case recipe.Shapeless:
 			shapelessRecipes = append(shapelessRecipes, protocol.ShapelessRecipe{
 				RecipeID:        uuid.New().String(),
 				Priority:        int32(i.Priority()),
-				Input:           stacksToIngredientItems(s.br, i.Input()),
-				Output:          stacksToRecipeStacks(s.br, i.Output()),
+				Input:           stacksToIngredientItems(br, i.Input()),
+				Output:          stacksToRecipeStacks(br, i.Output()),
 				Block:           i.Block(),
 				RecipeNetworkID: networkID,
 			})
@@ -141,8 +236,8 @@ func (s *Session) sendRecipes() {
 			userDataShapelessRecipes = append(userDataShapelessRecipes, protocol.UserDataShapelessRecipe{ShapelessRecipe: protocol.ShapelessRecipe{
 				RecipeID:        uuid.New().String(),
 				Priority:        int32(i.Priority()),
-				Input:           stacksToIngredientItems(s.br, i.Input()),
-				Output:          stacksToRecipeStacks(s.br, i.Output()),
+				Input:           stacksToIngredientItems(br, i.Input()),
+				Output:          stacksToRecipeStacks(br, i.Output()),
 				Block:           i.Block(),
 				RecipeNetworkID: networkID,
 			}})
@@ -157,14 +252,14 @@ func (s *Session) sendRecipes() {
 				Priority:        int32(i.Priority()),
 				Width:           int32(i.Shape().Width()),
 				Height:          int32(i.Shape().Height()),
-				Input:           stacksToIngredientItems(s.br, i.Input()),
-				Output:          stacksToRecipeStacks(s.br, i.Output()),
+				Input:           stacksToIngredientItems(br, i.Input()),
+				Output:          stacksToRecipeStacks(br, i.Output()),
 				Block:           i.Block(),
 				AssumeSymmetry:  true,
 				RecipeNetworkID: networkID,
 			})
 		case recipe.SmithingTransform:
-			input, output := stacksToIngredientItems(s.br, i.Input()), stacksToRecipeStacks(s.br, i.Output())
+			input, output := stacksToIngredientItems(br, i.Input()), stacksToRecipeStacks(br, i.Output())
 			smithingTransformRecipes = append(smithingTransformRecipes, protocol.SmithingTransformRecipe{
 				RecipeID:        uuid.New().String(),
 				Base:            input[0],
@@ -175,7 +270,7 @@ func (s *Session) sendRecipes() {
 				RecipeNetworkID: networkID,
 			})
 		case recipe.SmithingTrim:
-			input := stacksToIngredientItems(s.br, i.Input())
+			input := stacksToIngredientItems(br, i.Input())
 			smithingTrimRecipes = append(smithingTrimRecipes, protocol.SmithingTrimRecipe{
 				RecipeID:        uuid.New().String(),
 				Base:            input[0],
@@ -210,7 +305,7 @@ func (s *Session) sendRecipes() {
 			})
 		}
 	}
-	s.writePacket(&packet.CraftingData{
+	pkt := &packet.CraftingData{
 		ShapedRecipes:                shapedRecipes,
 		ShapelessRecipes:             shapelessRecipes,
 		MultiRecipes:                 multiRecipes,
@@ -220,15 +315,35 @@ func (s *Session) sendRecipes() {
 		PotionRecipes:                potionRecipes,
 		PotionContainerChangeRecipes: potionContainerChange,
 		ClearRecipes:                 true,
-	})
+	}
+	return pkt, recs
+}
+
+var trimDataCache struct {
+	mu           sync.RWMutex
+	patternCount int
+	matCount     int
+	pkt          *packet.TrimData
 }
 
 // sendArmourTrimData sends the armour trim data.
 func (s *Session) sendArmourTrimData() {
-	var trimPatterns []protocol.TrimPattern
-	var trimMaterials []protocol.TrimMaterial
+	templates := item.SmithingTemplates()
+	materials := item.ArmourTrimMaterials()
 
-	for _, t := range item.SmithingTemplates() {
+	trimDataCache.mu.RLock()
+	if trimDataCache.pkt != nil && trimDataCache.patternCount == len(templates) && trimDataCache.matCount == len(materials) {
+		pkt := trimDataCache.pkt
+		trimDataCache.mu.RUnlock()
+		s.writePacket(pkt)
+		return
+	}
+	trimDataCache.mu.RUnlock()
+
+	trimPatterns := make([]protocol.TrimPattern, 0, len(templates))
+	trimMaterials := make([]protocol.TrimMaterial, 0, len(materials))
+
+	for _, t := range templates {
 		if t == item.TemplateNetheriteUpgrade() {
 			continue
 		}
@@ -239,7 +354,7 @@ func (s *Session) sendArmourTrimData() {
 		})
 	}
 
-	for _, i := range item.ArmourTrimMaterials() {
+	for _, i := range materials {
 		if material, ok := i.(item.ArmourTrimMaterial); ok {
 			name, _ := i.EncodeItem()
 
@@ -251,7 +366,18 @@ func (s *Session) sendArmourTrimData() {
 		}
 	}
 
-	s.writePacket(&packet.TrimData{Patterns: trimPatterns, Materials: trimMaterials})
+	pkt := &packet.TrimData{Patterns: trimPatterns, Materials: trimMaterials}
+	trimDataCache.mu.Lock()
+	if trimDataCache.pkt == nil || trimDataCache.patternCount != len(templates) || trimDataCache.matCount != len(materials) {
+		trimDataCache.patternCount = len(templates)
+		trimDataCache.matCount = len(materials)
+		trimDataCache.pkt = pkt
+	} else {
+		pkt = trimDataCache.pkt
+	}
+	trimDataCache.mu.Unlock()
+
+	s.writePacket(pkt)
 }
 
 // sendInv sends the inventory passed to the client with the window ID.
@@ -429,7 +555,7 @@ func (s *Session) SendFood(food int, saturation, exhaustion float64) {
 func (s *Session) SendDialogue(d dialogue.Dialogue, e world.Entity) {
 	b, _ := json.Marshal(d)
 
-	h := s.handlers[packet.IDNPCRequest].(*NPCRequestHandler)
+	h := &s.npcHandler
 	h.dialogue = d
 	h.entityRuntimeID = s.entityRuntimeID(e)
 
@@ -456,7 +582,7 @@ func (s *Session) SendDialogue(d dialogue.Dialogue, e world.Entity) {
 }
 
 func (s *Session) CloseDialogue() {
-	h := s.handlers[packet.IDNPCRequest].(*NPCRequestHandler)
+	h := &s.npcHandler
 	if h.entityRuntimeID == 0 {
 		return
 	}
@@ -473,10 +599,13 @@ func (s *Session) CloseDialogue() {
 func (s *Session) SendForm(f form.Form) {
 	b, _ := json.Marshal(f)
 
-	h := s.handlers[packet.IDModalFormResponse].(*ModalFormResponseHandler)
+	h := &s.modalFormHandler
 	id := h.currentID.Add(1)
 
 	h.mu.Lock()
+	if h.forms == nil {
+		h.forms = make(map[uint32]form.Form)
+	}
 	if len(h.forms) > 10 {
 		s.conf.Log.Debug("SendForm: more than 10 active forms: dropping an existing one")
 		for k := range h.forms {
@@ -656,21 +785,35 @@ func (s *Session) EnableInstantRespawn(enable bool) {
 // HandleInventories starts handling the inventories of the Controllable entity of the session. It sends packets when
 // slots in the inventory are changed.
 func (s *Session) HandleInventories(tx *world.Tx, c Controllable, inv, offHand, enderChest, ui *inventory.Inventory, armour *inventory.Armour, heldSlot *uint32) {
-	s.inv = inv
-	s.inv.SlotFunc(s.broadcastInvFunc(tx, c))
-	s.offHand = offHand
-	s.offHand.SlotFunc(s.broadcastOffHandFunc(tx, c))
-	s.enderChest = enderChest
-	s.enderChest.SlotFunc(s.broadcastEnderChestFunc(tx, c))
-	s.armour = armour
-	s.armour.Inventory().SlotFunc(s.broadcastArmourFunc(tx, c))
-	s.ui = ui
-	s.ui.SlotFunc(s.uiInventoryFunc(tx, c))
+	s.invTx = tx
+	s.invC = c
+	if !s.invBound || s.inv != inv {
+		s.inv = inv
+		s.inv.SlotFunc(s.broadcastInvFunc())
+	}
+	if !s.invBound || s.offHand != offHand {
+		s.offHand = offHand
+		s.offHand.SlotFunc(s.broadcastOffHandFunc())
+	}
+	if !s.invBound || s.enderChest != enderChest {
+		s.enderChest = enderChest
+		s.enderChest.SlotFunc(s.broadcastEnderChestFunc())
+	}
+	if !s.invBound || s.armour != armour {
+		s.armour = armour
+		s.armour.Inventory().SlotFunc(s.broadcastArmourFunc())
+	}
+	if !s.invBound || s.ui != ui {
+		s.ui = ui
+		s.ui.SlotFunc(s.uiInventoryFunc())
+	}
 	s.heldSlot = heldSlot
+	s.invBound = true
 }
 
-func (s *Session) broadcastInvFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {
+func (s *Session) broadcastInvFunc() inventory.SlotFunc {
 	return func(slot int, _, after item.Stack) {
+		tx, c := s.invTx, s.invC
 		if slot == int(*s.heldSlot) {
 			for _, viewer := range tx.Viewers(c.Position()) {
 				viewer.ViewEntityItems(c)
@@ -682,18 +825,19 @@ func (s *Session) broadcastInvFunc(tx *world.Tx, c Controllable) inventory.SlotF
 	}
 }
 
-func (s *Session) broadcastEnderChestFunc(tx *world.Tx, _ Controllable) inventory.SlotFunc {
+func (s *Session) broadcastEnderChestFunc() inventory.SlotFunc {
 	return func(slot int, _, after item.Stack) {
 		if !s.inTransaction.Load() {
-			if _, ok := tx.Block(*s.openedPos.Load()).(block.EnderChest); ok {
+			if _, ok := s.invTx.Block(*s.openedPos.Load()).(block.EnderChest); ok {
 				s.ViewSlotChange(slot, after)
 			}
 		}
 	}
 }
 
-func (s *Session) broadcastOffHandFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {
+func (s *Session) broadcastOffHandFunc() inventory.SlotFunc {
 	return func(slot int, _, after item.Stack) {
+		tx, c := s.invTx, s.invC
 		for _, viewer := range tx.Viewers(c.Position()) {
 			viewer.ViewEntityItems(c)
 		}
@@ -707,7 +851,7 @@ func (s *Session) broadcastOffHandFunc(tx *world.Tx, c Controllable) inventory.S
 	}
 }
 
-func (s *Session) broadcastArmourFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {
+func (s *Session) broadcastArmourFunc() inventory.SlotFunc {
 	return func(slot int, before, after item.Stack) {
 		inTransaction := s.inTransaction.Load()
 		if !inTransaction {
@@ -717,6 +861,7 @@ func (s *Session) broadcastArmourFunc(tx *world.Tx, c Controllable) inventory.Sl
 			// Only send armour if the item type actually changed.
 			return
 		}
+		tx, c := s.invTx, s.invC
 		for _, viewer := range tx.Viewers(c.Position()) {
 			viewer.ViewEntityArmour(c)
 		}
@@ -729,9 +874,10 @@ func (s *Session) broadcastArmourFunc(tx *world.Tx, c Controllable) inventory.Sl
 
 // uiInventoryFunc handles an update to the UI inventory, used for updating enchantment options and possibly more
 // in the future.
-func (s *Session) uiInventoryFunc(tx *world.Tx, c Controllable) inventory.SlotFunc {
+func (s *Session) uiInventoryFunc() inventory.SlotFunc {
 	return func(slot int, _, after item.Stack) {
 		if slot == enchantingInputSlot && s.containerOpened.Load() {
+			tx, c := s.invTx, s.invC
 			pos := *s.openedPos.Load()
 			if _, enchanting := tx.Block(pos).(block.EnchantingTable); enchanting {
 				s.sendEnchantmentOptions(tx, c, pos, after)
@@ -829,6 +975,9 @@ func (s *Session) ShowHudElement(e hud.Element) {
 	defer s.hudMu.Unlock()
 
 	if _, ok := s.hiddenHud[e]; ok {
+		if s.hudUpdates == nil {
+			s.hudUpdates = make(map[hud.Element]bool)
+		}
 		s.hudUpdates[e] = true
 	} else if _, ok = s.hudUpdates[e]; ok {
 		delete(s.hudUpdates, e)
@@ -842,6 +991,9 @@ func (s *Session) HideHudElement(e hud.Element) {
 	defer s.hudMu.Unlock()
 
 	if _, ok := s.hiddenHud[e]; !ok {
+		if s.hudUpdates == nil {
+			s.hudUpdates = make(map[hud.Element]bool)
+		}
 		s.hudUpdates[e] = false
 	} else if _, ok = s.hudUpdates[e]; ok {
 		delete(s.hudUpdates, e)
@@ -875,10 +1027,13 @@ func (s *Session) SendHudUpdates() {
 			delete(s.hiddenHud, e)
 		} else {
 			hide = append(hide, int32(e.Uint8()))
+			if s.hiddenHud == nil {
+				s.hiddenHud = make(map[hud.Element]struct{})
+			}
 			s.hiddenHud[e] = struct{}{}
 		}
 	}
-	s.hudUpdates = make(map[hud.Element]bool)
+	clear(s.hudUpdates)
 	s.hudMu.Unlock()
 
 	if len(show) > 0 {
@@ -949,6 +1104,9 @@ func (s *Session) SendDebugShapes(dim world.Dimension) {
 				ExtraShapeData: &protocol.LastShape{},
 			})
 			continue
+		}
+		if s.debugShapes == nil {
+			s.debugShapes = make(map[int]debug.Shape)
 		}
 		s.debugShapes[update.id] = update.shape
 		shapes = append(shapes, debugShapeToProtocol(update.shape, dim, s.shapeAttachedEntityRuntimeID(update.shape)))
@@ -1035,7 +1193,7 @@ func stackFromItem(br world.BlockRegistry, it item.Stack) protocol.ItemStack {
 		},
 		Count:          uint16(it.Count()),
 		BlockRuntimeID: int32(blockRuntimeID),
-		NBTData:        item.WriteNBT(it, false),
+		NBTData:        item_writeNetworkNBT(it),
 	}
 }
 
@@ -1064,6 +1222,9 @@ func stackToItem(br world.BlockRegistry, it protocol.ItemStack) item.Stack {
 
 // instanceFromItem converts an item.Stack to its network ItemInstance representation.
 func instanceFromItem(br world.BlockRegistry, it item.Stack) protocol.ItemInstance {
+	if it.Empty() {
+		return protocol.ItemInstance{}
+	}
 	return protocol.ItemInstance{
 		StackNetworkID: item_id(it),
 		Stack:          stackFromItem(br, it),
@@ -1109,29 +1270,107 @@ func stacksToIngredientItems(_ world.BlockRegistry, inputs []recipe.Item) []prot
 	return items
 }
 
+type cachedCreativeEntry struct {
+	br         world.BlockRegistry
+	groupCount int
+	itemCount  int
+	groups     []protocol.CreativeGroup
+	items      []protocol.CreativeItem
+}
+
+var creativeCache struct {
+	mu         sync.RWMutex
+	groupCount int
+	itemCount  int
+	groups     []protocol.CreativeGroup
+	items      []protocol.CreativeItem
+	extra      []cachedCreativeEntry
+}
+
 // creativeContent returns all creative groups, and creative inventory items as protocol item stacks.
 func creativeContent(br world.BlockRegistry) ([]protocol.CreativeGroup, []protocol.CreativeItem) {
-	groups := make([]protocol.CreativeGroup, 0, len(creative.Groups()))
-	for _, group := range creative.Groups() {
+	rawGroups, rawItems := creative_lists()
+	groupCount, itemCount := len(rawGroups), len(rawItems)
+	isDefault := br == world.DefaultBlockRegistry
+
+	creativeCache.mu.RLock()
+	if isDefault {
+		if creativeCache.groups != nil && creativeCache.groupCount == groupCount && creativeCache.itemCount == itemCount {
+			g, it := creativeCache.groups, creativeCache.items
+			creativeCache.mu.RUnlock()
+			return g, it
+		}
+	} else if br != nil && reflect.TypeOf(br).Comparable() {
+		for _, entry := range creativeCache.extra {
+			if entry.br == br && entry.groupCount == groupCount && entry.itemCount == itemCount {
+				g, it := entry.groups, entry.items
+				creativeCache.mu.RUnlock()
+				return g, it
+			}
+		}
+	}
+	creativeCache.mu.RUnlock()
+
+	groups, it := buildCreativeContent(br, rawGroups, rawItems)
+
+	creativeCache.mu.Lock()
+	if isDefault {
+		if creativeCache.groups == nil || creativeCache.groupCount != groupCount || creativeCache.itemCount != itemCount {
+			creativeCache.groupCount = groupCount
+			creativeCache.itemCount = itemCount
+			creativeCache.groups = groups
+			creativeCache.items = it
+		} else {
+			groups, it = creativeCache.groups, creativeCache.items
+		}
+	} else if br != nil && reflect.TypeOf(br).Comparable() && len(creativeCache.extra) < 16 {
+		found := false
+		for _, entry := range creativeCache.extra {
+			if entry.br == br && entry.groupCount == groupCount && entry.itemCount == itemCount {
+				groups, it = entry.groups, entry.items
+				found = true
+				break
+			}
+		}
+		if !found {
+			creativeCache.extra = append(creativeCache.extra, cachedCreativeEntry{
+				br:         br,
+				groupCount: groupCount,
+				itemCount:  itemCount,
+				groups:     groups,
+				items:      it,
+			})
+		}
+	}
+	creativeCache.mu.Unlock()
+
+	return groups, it
+}
+
+func buildCreativeContent(br world.BlockRegistry, rawGroups []creative.Group, rawItems []creative.Item) ([]protocol.CreativeGroup, []protocol.CreativeItem) {
+	groups := make([]protocol.CreativeGroup, 0, len(rawGroups))
+	groupIndex := make(map[string]uint32, len(rawGroups))
+	for idx, group := range rawGroups {
 		groups = append(groups, protocol.CreativeGroup{
 			Category: group.Category.Uint8(),
 			Name:     group.Name,
 			Icon:     deleteDamage(stackFromItem(br, group.Icon)),
 		})
+		if _, exists := groupIndex[group.Name]; !exists {
+			groupIndex[group.Name] = uint32(idx)
+		}
 	}
 
-	it := make([]protocol.CreativeItem, 0, len(creative.Items()))
-	for index, i := range creative.Items() {
-		group := slices.IndexFunc(creative.Groups(), func(group creative.Group) bool {
-			return group.Name == i.Group
-		})
-		if group < 0 {
+	it := make([]protocol.CreativeItem, 0, len(rawItems))
+	for index, i := range rawItems {
+		group, ok := groupIndex[i.Group]
+		if !ok {
 			continue
 		}
 		it = append(it, protocol.CreativeItem{
 			CreativeItemNetworkID: uint32(index) + 1,
 			Item:                  deleteDamage(stackFromItem(br, i.Stack)),
-			GroupIndex:            uint32(group),
+			GroupIndex:            group,
 		})
 	}
 	return groups, it
@@ -1388,3 +1627,12 @@ func gameTypeFromMode(mode world.GameMode) int32 {
 //
 //go:linkname item_id github.com/df-mc/dragonfly/server/item.id
 func item_id(s item.Stack) int32
+
+//go:linkname item_writeNetworkNBT github.com/df-mc/dragonfly/server/item.writeNetworkNBT
+func item_writeNetworkNBT(s item.Stack) map[string]any
+
+//go:linkname recipe_list github.com/df-mc/dragonfly/server/item/recipe.recipesList
+func recipe_list() []recipe.Recipe
+
+//go:linkname creative_lists github.com/df-mc/dragonfly/server/item/creative.creativeLists
+func creative_lists() ([]creative.Group, []creative.Item)

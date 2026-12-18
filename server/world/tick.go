@@ -106,9 +106,13 @@ func (t ticker) tick(tx *Tx) {
 
 // performNeighbourUpdates performs all block updates that came as a result of a neighbouring block being changed.
 func (t ticker) performNeighbourUpdates(tx *Tx) {
-	updates := slices.Clone(tx.World().neighbourUpdates)
-	clear(tx.World().neighbourUpdates)
-	tx.World().neighbourUpdates = tx.World().neighbourUpdates[:0]
+	w := tx.World()
+	if len(w.neighbourUpdates) == 0 {
+		return
+	}
+	updates := slices.Clone(w.neighbourUpdates)
+	clear(w.neighbourUpdates)
+	w.neighbourUpdates = w.neighbourUpdates[:0]
 
 	for _, update := range updates {
 		pos, changedNeighbour := update.pos, update.neighbour
@@ -125,20 +129,21 @@ func (t ticker) performNeighbourUpdates(tx *Tx) {
 
 // tickBlocksRandomly executes random block ticks in loaded chunks within range of loaders.
 func (t ticker) tickBlocksRandomly(tx *Tx, loaders []*Loader, tick int64) {
-	var (
-		r             = int32(tx.World().tickRange())
-		g             randUint4
-		blockEntities []cube.Pos
-		randomBlocks  []cube.Pos
-	)
+	w := tx.World()
+	r := int32(w.tickRange())
 	if r == 0 {
 		// NOP if the simulation distance is 0.
 		return
 	}
+	var g randUint4
+	blockEntities := w.tickBlockEntities[:0]
+	randomBlocks := w.tickRandomBlocks[:0]
 
-	loaded := make([]ChunkPos, 0, len(loaders))
-	if tx.World().conf.Synchronous {
-		loaded = slices.Collect(maps.Keys(tx.World().chunks))
+	loaded := w.tickLoaded[:0]
+	if w.conf.Synchronous {
+		for pos := range w.chunks {
+			loaded = append(loaded, pos)
+		}
 	} else {
 		for _, loader := range loaders {
 			loader.mu.RLock()
@@ -149,34 +154,47 @@ func (t ticker) tickBlocksRandomly(tx *Tx, loaders []*Loader, tick int64) {
 		}
 	}
 
-	for pos, c := range tx.World().chunks {
+	br := w.conf.Blocks
+	speed := w.conf.RandomTickSpeed
+	minRangeY := tx.Range().Min() >> 4
+	rng := w.r
+
+	for pos, c := range w.chunks {
 		if !t.anyWithinDistance(pos, loaded, r) {
 			// No loaders in this chunk that are within the simulation distance, so proceed to the next.
 			continue
 		}
-		blockEntities = append(blockEntities, slices.Collect(maps.Keys(c.BlockEntities))...)
+		if len(c.BlockEntities) > 0 {
+			for bePos := range c.BlockEntities {
+				blockEntities = append(blockEntities, bePos)
+			}
+		}
+		if speed <= 0 {
+			continue
+		}
 
 		cx, cz := int(pos[0]<<4), int(pos[1]<<4)
-
-		// We generate up to j random positions for every sub chunk.
-		for j := 0; j < tx.World().conf.RandomTickSpeed; j++ {
-			x, y, z := g.uint4(tx.World().r), g.uint4(tx.World().r), g.uint4(tx.World().r)
-
-			for i, sub := range c.Sub() {
-				if sub.Empty() {
-					// SubChunk is empty, so skip it right away.
-					continue
+		for i, sub := range c.Sub() {
+			if sub.Empty() {
+				continue
+			}
+			layer0 := sub.Layers()[0]
+			pal := layer0.Palette()
+			anyRandomTick := false
+			for pi, n := 0, pal.Len(); pi < n; pi++ {
+				if br.RandomTickBlock(pal.Value(uint16(pi))) {
+					anyRandomTick = true
+					break
 				}
-				// Generally we would want to make sure the block has its block entities, but provided blocks
-				// with block entities are generally ticked already, we are safe to assume that blocks
-				// implementing the RandomTicker don't rely on additional block entity data.
-				if rid := sub.Layers()[0].At(x, y, z); tx.World().conf.Blocks.RandomTickBlock(rid) {
-					subY := (i + (tx.Range().Min() >> 4)) << 4
+			}
+			if !anyRandomTick {
+				continue
+			}
+			subY := (i + minRangeY) << 4
+			for j := 0; j < speed; j++ {
+				x, y, z := g.uint4(rng), g.uint4(rng), g.uint4(rng)
+				if rid := layer0.At(x, y, z); br.RandomTickBlock(rid) {
 					randomBlocks = append(randomBlocks, cube.Pos{cx + int(x), subY + int(y), cz + int(z)})
-
-					// Only generate new coordinates if a tickable block was actually found. If not, we can just re-use
-					// the coordinates for the next sub chunk.
-					x, y, z = g.uint4(tx.World().r), g.uint4(tx.World().r), g.uint4(tx.World().r)
 				}
 			}
 		}
@@ -184,7 +202,7 @@ func (t ticker) tickBlocksRandomly(tx *Tx, loaders []*Loader, tick int64) {
 
 	for _, pos := range randomBlocks {
 		if rb, ok := tx.Block(pos).(RandomTicker); ok {
-			rb.RandomTick(pos, tx, tx.World().r)
+			rb.RandomTick(pos, tx, rng)
 		}
 	}
 	for _, pos := range blockEntities {
@@ -192,6 +210,9 @@ func (t ticker) tickBlocksRandomly(tx *Tx, loaders []*Loader, tick int64) {
 			tb.Tick(tick, pos, tx)
 		}
 	}
+	w.tickLoaded = loaded[:0]
+	w.tickBlockEntities = blockEntities[:0]
+	w.tickRandomBlocks = randomBlocks[:0]
 }
 
 // anyWithinDistance checks if any of the ChunkPos loaded are within the distance r of the ChunkPos pos.
@@ -308,6 +329,9 @@ func newScheduledTickQueue(tick int64) *scheduledTickQueue {
 // queue.
 func (queue *scheduledTickQueue) tick(tx *Tx, tick int64) {
 	queue.currentTick = tick
+	if len(queue.ticks) == 0 {
+		return
+	}
 
 	w := tx.World()
 	for _, t := range queue.ticks {

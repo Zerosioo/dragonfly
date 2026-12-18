@@ -13,31 +13,94 @@ import (
 // selects the disk format over the network one, which differ in how an item's
 // damage is written and in whether the stack is wrapped with its name and count.
 func WriteNBT(s Stack, disk bool) map[string]any {
-	tag := make(map[string]any)
 	if s.Empty() {
-		return tag
+		return map[string]any{}
 	}
-	if nbt, ok := s.Item().(world.NBTer); ok {
-		for k, v := range nbt.EncodeNBT() {
-			tag[k] = v
-		}
+	if !disk {
+		return writeTagNBT(s, false, false)
 	}
-	writeAnvilCost(tag, s)
-	writeDamage(tag, s, disk)
-	writeDisplay(tag, s)
-	writeDragonflyData(tag, s)
-	writeEnchantments(tag, s)
-	writeUnbreakable(tag, s)
-
-	data := make(map[string]any)
-	if disk {
-		writeItemStack(data, tag, s)
-	} else {
-		for k, v := range tag {
-			data[k] = v
-		}
-	}
+	tag := writeTagNBT(s, true, true)
+	data := make(map[string]any, 4)
+	writeItemStack(data, tag, s)
 	return data
+}
+
+// writeNetworkNBT encodes the network tag map for s, returning nil when no
+// tags are present to avoid allocating an empty map on hot network paths.
+//
+// noinspection GoUnusedFunction
+//
+//lint:ignore U1000 Used via go:linkname from server/session.
+func writeNetworkNBT(s Stack) map[string]any {
+	if s.Empty() {
+		return nil
+	}
+	return writeTagNBT(s, false, true)
+}
+
+func writeTagNBT(s Stack, disk, allowNil bool) map[string]any {
+	var tag map[string]any
+	if nbt, ok := s.Item().(world.NBTer); ok {
+		if encoded := nbt.EncodeNBT(); len(encoded) > 0 {
+			tag = make(map[string]any, len(encoded)+2)
+			for k, v := range encoded {
+				tag[k] = v
+			}
+		}
+	}
+	if cost := s.AnvilCost(); cost > 0 {
+		if tag == nil {
+			tag = make(map[string]any, 2)
+		}
+		tag["RepairCost"] = int32(cost)
+	}
+	if _, ok := s.Item().(Durable); ok {
+		if v, has := tag["Damage"]; !has || v.(int16) == 0 {
+			if tag == nil {
+				tag = make(map[string]any, 2)
+			}
+			if disk {
+				tag["Damage"] = int16(s.MaxDurability() - s.Durability())
+			} else {
+				tag["Damage"] = int32(s.MaxDurability() - s.Durability())
+			}
+		}
+	}
+	if name, lore := s.CustomName(), s.Lore(); name != "" || len(lore) != 0 {
+		if tag == nil {
+			tag = make(map[string]any, 2)
+		}
+		v := make(map[string]any, 2)
+		if name != "" {
+			v["Name"] = name
+		}
+		if len(lore) != 0 {
+			v["Lore"] = lore
+		}
+		tag["display"] = v
+	}
+	if v := s.Values(); len(v) != 0 {
+		if tag == nil {
+			tag = make(map[string]any, 2)
+		}
+		writeDragonflyData(tag, s)
+	}
+	if len(s.Enchantments()) != 0 {
+		if tag == nil {
+			tag = make(map[string]any, 2)
+		}
+		writeEnchantments(tag, s)
+	}
+	if s.Unbreakable() {
+		if tag == nil {
+			tag = make(map[string]any, 2)
+		}
+		tag["Unbreakable"] = byte(1)
+	}
+	if tag == nil && !allowNil {
+		return map[string]any{}
+	}
+	return tag
 }
 
 // ReadNBT decodes the data of an item into an item stack. A nil s selects the
@@ -141,49 +204,6 @@ func writeEnchantments(m map[string]any, s Stack) {
 			}
 		}
 		m["ench"] = enchantments
-	}
-}
-
-// writeDisplay writes the display name and lore of an item to a map for NBT encoding.
-func writeDisplay(m map[string]any, s Stack) {
-	name, lore := s.CustomName(), s.Lore()
-	v := map[string]any{}
-	if name != "" {
-		v["Name"] = name
-	}
-	if len(lore) != 0 {
-		v["Lore"] = lore
-	}
-	if len(v) != 0 {
-		m["display"] = v
-	}
-}
-
-// writeDamage writes the damage to a Stack (either an int16 for disk or int32 for network) to a map for NBT
-// encoding.
-func writeDamage(m map[string]any, s Stack, disk bool) {
-	if v, ok := m["Damage"]; !ok || v.(int16) == 0 {
-		if _, ok := s.Item().(Durable); ok {
-			if disk {
-				m["Damage"] = int16(s.MaxDurability() - s.Durability())
-			} else {
-				m["Damage"] = int32(s.MaxDurability() - s.Durability())
-			}
-		}
-	}
-}
-
-// writeAnvilCost ...
-func writeAnvilCost(m map[string]any, s Stack) {
-	if cost := s.AnvilCost(); cost > 0 {
-		m["RepairCost"] = int32(cost)
-	}
-}
-
-// writeUnbreakable writes the unbreakable tag to an item stack if it is unbreakable.
-func writeUnbreakable(m map[string]any, s Stack) {
-	if s.Unbreakable() {
-		m["Unbreakable"] = byte(1)
 	}
 }
 

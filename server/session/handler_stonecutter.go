@@ -12,7 +12,7 @@ const stonecutterInputSlot = 0x03
 
 // handleStonecutting handles a CraftRecipe stack request action made using a stonecutter.
 func (h *ItemStackRequestHandler) handleStonecutting(a *protocol.CraftRecipeStackRequestAction, s *Session, tx *world.Tx) error {
-	craft, ok := s.recipes[a.RecipeNetworkID]
+	craft, ok := s.recipe(a.RecipeNetworkID)
 	if !ok {
 		return fmt.Errorf("recipe with network id %v does not exist", a.RecipeNetworkID)
 	}

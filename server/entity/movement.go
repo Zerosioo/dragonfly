@@ -2,6 +2,7 @@ package entity
 
 import (
 	"github.com/df-mc/dragonfly/server/block/cube"
+	"github.com/df-mc/dragonfly/server/block/model"
 	"github.com/df-mc/dragonfly/server/world"
 	"github.com/go-gl/mathgl/mgl64"
 	"math"
@@ -14,6 +15,8 @@ type MovementComputer struct {
 	DragBeforeGravity bool
 
 	onGround bool
+	bboxes   []cube.BBox
+	movement Movement
 }
 
 // Movement represents the movement of a world.Entity as a result of a call to MovementComputer.TickMovement. The
@@ -30,6 +33,9 @@ type Movement struct {
 // Send sends the Movement to any viewers watching the entity at the time of the movement. If the position/velocity
 // changes were negligible, nothing is sent.
 func (m *Movement) Send() {
+	if len(m.v) == 0 {
+		return
+	}
 	posChanged := !m.dpos.ApproxEqualThreshold(zeroVec3, epsilon)
 	velChanged := !m.dvel.ApproxEqualThreshold(zeroVec3, epsilon)
 
@@ -69,10 +75,11 @@ func (c *MovementComputer) TickMovement(e world.Entity, pos, vel mgl64.Vec3, rot
 	vel = c.applyHorizontalForces(tx, pos, c.applyVerticalForces(vel))
 	dPos, vel := c.CheckCollision(tx, e, pos, vel)
 
-	return &Movement{v: viewers, e: e,
+	c.movement = Movement{v: viewers, e: e,
 		pos: pos.Add(dPos), vel: vel, dpos: dPos, dvel: vel.Sub(velBefore),
 		rot: rot, onGround: c.onGround,
 	}
+	return &c.movement
 }
 
 // OnGround checks if the entity that this computer calculates is currently on the ground.
@@ -124,7 +131,8 @@ func (c *MovementComputer) CheckCollision(tx *world.Tx, e world.Entity, pos, vel
 
 	// Entities only ever have a single bounding box.
 	entityBBox := e.H().Type().BBox(e).Translate(pos)
-	blocks := blockBBoxsAround(tx, entityBBox.Extend(vel))
+	blocks := blockBBoxsAroundInto(tx, entityBBox.Extend(vel), c.bboxes[:0])
+	c.bboxes = blocks
 
 	if !mgl64.FloatEqualThreshold(deltaY, 0, epsilon) {
 		// First we move the entity BBox on the Y axis.
@@ -168,9 +176,8 @@ func (c *MovementComputer) CheckCollision(tx *world.Tx, e world.Entity, pos, vel
 	return mgl64.Vec3{deltaX, deltaY, deltaZ}, vel
 }
 
-// blockBBoxsAround returns all blocks around the entity passed, using the BBox passed to make a prediction of
-// what blocks need to have their BBox returned.
-func blockBBoxsAround(tx *world.Tx, box cube.BBox) []cube.BBox {
+// blockBBoxsAroundInto appends collision bounding boxes of blocks around box into dst.
+func blockBBoxsAroundInto(tx *world.Tx, box cube.BBox, dst []cube.BBox) []cube.BBox {
 	grown := box.Grow(0.25)
 	min, max := grown.Min(), grown.Max()
 	minX, minY, minZ := int(math.Floor(min[0])), int(math.Floor(min[1])), int(math.Floor(min[2]))
@@ -178,24 +185,27 @@ func blockBBoxsAround(tx *world.Tx, box cube.BBox) []cube.BBox {
 	// maximum cannot collide with it.
 	maxX, maxY, maxZ := int(math.Ceil(max[0])), int(math.Ceil(max[1])), int(math.Ceil(max[2]))
 
-	// A prediction of one BBox per block, plus an additional 2, in case. Allocate
-	// it lazily so that entities moving through air do not allocate an empty slice
-	// every tick.
-	predicted := (maxX-minX)*(maxY-minY)*(maxZ-minZ) + 2
-	var blockBBoxs []cube.BBox
+	air := tx.World().BlockRegistry().Air()
 	for y := minY; y < maxY; y++ {
 		for x := minX; x < maxX; x++ {
 			for z := minZ; z < maxZ; z++ {
 				pos := cube.Pos{x, y, z}
-				boxes := tx.Block(pos).Model().BBox(pos, tx)
-				if len(boxes) != 0 && blockBBoxs == nil {
-					blockBBoxs = make([]cube.BBox, 0, predicted)
+				b := tx.Block(pos)
+				if b == air {
+					continue
 				}
-				for _, box := range boxes {
-					blockBBoxs = append(blockBBoxs, box.Translate(mgl64.Vec3{float64(x), float64(y), float64(z)}))
+				switch m := b.Model().(type) {
+				case model.Solid:
+					dst = append(dst, cube.Box(float64(x), float64(y), float64(z), float64(x+1), float64(y+1), float64(z+1)))
+				case model.Empty:
+					continue
+				default:
+					for _, bb := range m.BBox(pos, tx) {
+						dst = append(dst, bb.Translate(mgl64.Vec3{float64(x), float64(y), float64(z)}))
+					}
 				}
 			}
 		}
 	}
-	return blockBBoxs
+	return dst
 }

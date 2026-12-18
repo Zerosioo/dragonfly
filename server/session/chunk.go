@@ -28,26 +28,40 @@ func (s *Session) ViewChunk(pos world.ChunkPos, dim world.Dimension, blockEntiti
 // ViewSubChunks ...
 func (s *Session) ViewSubChunks(centre world.SubChunkPos, offsets []protocol.SubChunkOffset, tx *world.Tx) {
 	r := tx.Range()
+	cacheEnabled := s.conn.ClientCacheEnabled()
 
 	entries := make([]protocol.SubChunkEntry, 0, len(offsets))
-	transaction := make(map[uint64]struct{})
+	var transaction map[uint64]struct{}
+	if cacheEnabled {
+		transaction = make(map[uint64]struct{})
+	}
+	var (
+		lastPos world.ChunkPos
+		lastCol *world.Column
+		lastHM  chunk.HeightMap
+		hasLast bool
+	)
 	for _, offset := range offsets {
 		ind := int16(centre.Y()) + int16(offset[1]) - int16(r[0])>>4
 		if ind < 0 || ind > int16(r.Height()>>4) {
 			entries = append(entries, protocol.SubChunkEntry{Result: protocol.SubChunkResultIndexOutOfBounds, Offset: offset})
 			continue
 		}
-		col, ok := s.chunkLoader.Chunk(world.ChunkPos{
+		pos := world.ChunkPos{
 			centre.X() + int32(offset[0]),
 			centre.Z() + int32(offset[2]),
-		})
-		if !ok {
-			entries = append(entries, protocol.SubChunkEntry{Result: protocol.SubChunkResultChunkNotFound, Offset: offset})
-			continue
 		}
-		entries = append(entries, s.subChunkEntry(offset, ind, col, transaction))
+		if !hasLast || pos != lastPos {
+			col, ok := s.chunkLoader.Chunk(pos)
+			if !ok {
+				entries = append(entries, protocol.SubChunkEntry{Result: protocol.SubChunkResultChunkNotFound, Offset: offset})
+				continue
+			}
+			lastPos, lastCol, lastHM, hasLast = pos, col, col.HeightMap(), true
+		}
+		entries = append(entries, s.subChunkEntry(offset, ind, lastCol, lastHM, cacheEnabled, transaction))
 	}
-	if s.conn.ClientCacheEnabled() && len(transaction) > 0 {
+	if cacheEnabled && len(transaction) > 0 {
 		s.blobMu.Lock()
 		s.openChunkTransactions = append(s.openChunkTransactions, transaction)
 		s.blobMu.Unlock()
@@ -56,14 +70,14 @@ func (s *Session) ViewSubChunks(centre world.SubChunkPos, offsets []protocol.Sub
 	s.writePacket(&packet.SubChunk{
 		Dimension:       int32(dim),
 		Position:        protocol.SubChunkPos(centre),
-		CacheEnabled:    s.conn.ClientCacheEnabled(),
+		CacheEnabled:    cacheEnabled,
 		SubChunkEntries: entries,
 	})
 }
 
-func (s *Session) subChunkEntry(offset protocol.SubChunkOffset, ind int16, col *world.Column, transaction map[uint64]struct{}) protocol.SubChunkEntry {
-	chunkMap := col.HeightMap()
+func (s *Session) subChunkEntry(offset protocol.SubChunkOffset, ind int16, col *world.Column, chunkMap chunk.HeightMap, cacheEnabled bool, transaction map[uint64]struct{}) protocol.SubChunkEntry {
 	subMapType, subMap := byte(protocol.HeightMapDataHasData), protocol.HeightMap{}
+	subY := col.SubY(ind)
 	higher, lower := true, true
 	for z := uint8(0); z < 16; z++ {
 		for x := uint8(0); x < 16; x++ {
@@ -75,7 +89,7 @@ func (s *Session) subChunkEntry(offset protocol.SubChunkOffset, ind int16, col *
 			case otherInd < ind:
 				subMap[z][x], higher = -1, false
 			default:
-				subMap[z][x], lower, higher = int8(y-col.SubY(otherInd)), false, false
+				subMap[z][x], lower, higher = int8(y-subY), false, false
 			}
 		}
 	}
@@ -103,34 +117,54 @@ func (s *Session) subChunkEntry(offset protocol.SubChunkOffset, ind int16, col *
 
 	serialisedSubChunk := chunk.EncodeSubChunk(col.Chunk, chunk.NetworkEncoding, int(ind))
 
-	blockEntityBuf := bytes.NewBuffer(nil)
-	enc := nbt.NewEncoderWithEncoding(blockEntityBuf, nbt.NetworkLittleEndian)
-	for pos, b := range col.BlockEntities {
-		if n, ok := b.(world.NBTer); ok && col.SubIndex(int16(pos.Y())) == ind {
-			d := n.EncodeNBT()
-			d["x"], d["y"], d["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2])
-			_ = enc.Encode(d)
+	var beBytes []byte
+	if len(col.BlockEntities) > 0 {
+		var blockEntityBuf *bytes.Buffer
+		var enc *nbt.Encoder
+		for pos, b := range col.BlockEntities {
+			if n, ok := b.(world.NBTer); ok && col.SubIndex(int16(pos.Y())) == ind {
+				if blockEntityBuf == nil {
+					blockEntityBuf = bytes.NewBuffer(nil)
+					enc = nbt.NewEncoderWithEncoding(blockEntityBuf, nbt.NetworkLittleEndian)
+				}
+				d := n.EncodeNBT()
+				d["x"], d["y"], d["z"] = int32(pos[0]), int32(pos[1]), int32(pos[2])
+				_ = enc.Encode(d)
+			}
+		}
+		if blockEntityBuf != nil {
+			beBytes = blockEntityBuf.Bytes()
 		}
 	}
 
-	entry := protocol.SubChunkEntry{
+	if cacheEnabled {
+		if hash := xxhash.Sum64(serialisedSubChunk); s.trackBlob(hash, serialisedSubChunk) {
+			transaction[hash] = struct{}{}
+			return protocol.SubChunkEntry{
+				Result:              protocol.SubChunkResultSuccess,
+				BlobHash:            protocol.Option(hash),
+				RawPayload:          protocol.Option(beBytes),
+				HeightMapType:       subMapType,
+				HeightMapData:       subMapData,
+				RenderHeightMapType: subMapType,
+				RenderHeightMapData: subMapData,
+				Offset:              offset,
+			}
+		}
+	}
+	payload := serialisedSubChunk
+	if len(beBytes) > 0 {
+		payload = append(serialisedSubChunk, beBytes...)
+	}
+	return protocol.SubChunkEntry{
 		Result:              protocol.SubChunkResultSuccess,
-		RawPayload:          protocol.Option(append(serialisedSubChunk, blockEntityBuf.Bytes()...)),
+		RawPayload:          protocol.Option(payload),
 		HeightMapType:       subMapType,
 		HeightMapData:       subMapData,
 		RenderHeightMapType: subMapType,
 		RenderHeightMapData: subMapData,
 		Offset:              offset,
 	}
-	if s.conn.ClientCacheEnabled() {
-		if hash := xxhash.Sum64(serialisedSubChunk); s.trackBlob(hash, serialisedSubChunk) {
-			transaction[hash] = struct{}{}
-
-			entry.BlobHash = protocol.Option(hash)
-			entry.RawPayload = protocol.Option(blockEntityBuf.Bytes())
-		}
-	}
-	return entry
 }
 
 // dimensionID returns the dimension ID of the world that the session is in.
@@ -172,25 +206,35 @@ func (s *Session) sendBlobHashes(pos world.ChunkPos, dim world.Dimension, c *chu
 
 	s.blobMu.Lock()
 	s.openChunkTransactions = append(s.openChunkTransactions, m)
-	if l := len(s.blobs); l > 4096 {
+	if len(s.blobs) > 4096 {
+		l := len(s.blobs)
 		s.blobMu.Unlock()
 		s.conf.Log.Error("too many blobs pending", "n", l)
 		return
+	}
+	if s.blobs == nil {
+		s.blobs = make(map[uint64][]byte, len(hashes))
 	}
 	for i := range hashes {
 		s.blobs[hashes[i]] = blobs[i]
 	}
 	s.blobMu.Unlock()
 
-	// Length of 1 byte for the border block count.
-	raw := bytes.NewBuffer(make([]byte, 1, 32))
-	enc := nbt.NewEncoderWithEncoding(raw, nbt.NetworkLittleEndian)
-	for bp, b := range blockEntities {
-		if n, ok := b.(world.NBTer); ok {
-			d := n.EncodeNBT()
-			d["x"], d["y"], d["z"] = int32(bp[0]), int32(bp[1]), int32(bp[2])
-			_ = enc.Encode(d)
+	var rawBytes []byte
+	if len(blockEntities) == 0 {
+		rawBytes = []byte{0}
+	} else {
+		// Length of 1 byte for the border block count.
+		raw := bytes.NewBuffer(make([]byte, 1, 32))
+		enc := nbt.NewEncoderWithEncoding(raw, nbt.NetworkLittleEndian)
+		for bp, b := range blockEntities {
+			if n, ok := b.(world.NBTer); ok {
+				d := n.EncodeNBT()
+				d["x"], d["y"], d["z"] = int32(bp[0]), int32(bp[1]), int32(bp[2])
+				_ = enc.Encode(d)
+			}
 		}
+		rawBytes = raw.Bytes()
 	}
 
 	s.writePacket(&packet.LevelChunk{
@@ -199,7 +243,7 @@ func (s *Session) sendBlobHashes(pos world.ChunkPos, dim world.Dimension, c *chu
 		SubChunkCount: count,
 		CacheEnabled:  true,
 		BlobHashes:    hashes,
-		RawPayload:    raw.Bytes(),
+		RawPayload:    rawBytes,
 	})
 }
 
@@ -217,29 +261,44 @@ func (s *Session) sendNetworkChunk(pos world.ChunkPos, dim world.Dimension, c *c
 	}
 
 	data := chunk.Encode(c, chunk.NetworkEncoding)
-	chunkBuf := bytes.NewBuffer(nil)
-	for _, s := range data.SubChunks {
-		_, _ = chunkBuf.Write(s)
+	totalLen := len(data.Biomes) + 1
+	for _, sub := range data.SubChunks {
+		totalLen += len(sub)
 	}
-	_, _ = chunkBuf.Write(data.Biomes)
-
-	// Length of 1 byte for the border block count.
-	chunkBuf.WriteByte(0)
-
-	enc := nbt.NewEncoderWithEncoding(chunkBuf, nbt.NetworkLittleEndian)
-	for bp, b := range blockEntities {
-		if n, ok := b.(world.NBTer); ok {
-			d := n.EncodeNBT()
-			d["x"], d["y"], d["z"] = int32(bp[0]), int32(bp[1]), int32(bp[2])
-			_ = enc.Encode(d)
+	var rawPayload []byte
+	if len(blockEntities) == 0 {
+		rawPayload = make([]byte, totalLen)
+		off := 0
+		for _, sub := range data.SubChunks {
+			off += copy(rawPayload[off:], sub)
 		}
+		off += copy(rawPayload[off:], data.Biomes)
+		rawPayload[off] = 0
+	} else {
+		chunkBuf := bytes.NewBuffer(make([]byte, 0, totalLen+32))
+		for _, sub := range data.SubChunks {
+			_, _ = chunkBuf.Write(sub)
+		}
+		_, _ = chunkBuf.Write(data.Biomes)
+		// Length of 1 byte for the border block count.
+		chunkBuf.WriteByte(0)
+
+		enc := nbt.NewEncoderWithEncoding(chunkBuf, nbt.NetworkLittleEndian)
+		for bp, b := range blockEntities {
+			if n, ok := b.(world.NBTer); ok {
+				d := n.EncodeNBT()
+				d["x"], d["y"], d["z"] = int32(bp[0]), int32(bp[1]), int32(bp[2])
+				_ = enc.Encode(d)
+			}
+		}
+		rawPayload = chunkBuf.Bytes()
 	}
 
 	s.writePacket(&packet.LevelChunk{
 		Dimension:     s.dimensionID(dim),
 		Position:      protocol.ChunkPos{pos.X(), pos.Z()},
 		SubChunkCount: uint32(len(data.SubChunks)),
-		RawPayload:    append([]byte(nil), chunkBuf.Bytes()...),
+		RawPayload:    rawPayload,
 	})
 }
 
@@ -251,6 +310,9 @@ func (s *Session) trackBlob(hash uint64, blob []byte) bool {
 		s.blobMu.Unlock()
 		s.conf.Log.Error("too many blobs pending", "n", l)
 		return false
+	}
+	if s.blobs == nil {
+		s.blobs = make(map[uint64][]byte)
 	}
 	s.blobs[hash] = blob
 	s.blobMu.Unlock()

@@ -20,24 +20,28 @@ func (t ptype) Open(tx *world.Tx, handle *world.EntityHandle, data *world.Entity
 		playerData: pd,
 	}
 
-	pd.offHand.SlotValidatorFunc(func(s item.Stack, _ int) bool {
-		if s.Empty() {
-			return true
-		}
-		it, allowedInOffhand := s.Item().(item.OffHand)
-		return allowedInOffhand && it.OffHand()
-	})
-
 	if pd.s != nil {
 		pd.s.HandleInventories(tx, p, pd.inv, pd.offHand, pd.enderChest, pd.ui, pd.armour, pd.heldSlot)
 	} else {
-		pd.inv.SlotFunc(func(slot int, before, after item.Stack) {
-			if slot == int(*p.heldSlot) {
-				p.broadcastItems(slot, before, after)
-			}
-		})
-		pd.offHand.SlotFunc(p.broadcastItems)
-		pd.armour.Inventory().SlotFunc(p.broadcastArmour)
+		pd.curPlayer = p
+		if !pd.slotBound {
+			pd.slotBound = true
+			pd.inv.SlotFunc(func(slot int, before, after item.Stack) {
+				if cur := pd.curPlayer; cur != nil && slot == int(*cur.heldSlot) {
+					cur.broadcastItems(slot, before, after)
+				}
+			})
+			pd.offHand.SlotFunc(func(slot int, before, after item.Stack) {
+				if cur := pd.curPlayer; cur != nil {
+					cur.broadcastItems(slot, before, after)
+				}
+			})
+			pd.armour.Inventory().SlotFunc(func(slot int, before, after item.Stack) {
+				if cur := pd.curPlayer; cur != nil {
+					cur.broadcastArmour(slot, before, after)
+				}
+			})
+		}
 	}
 	return p
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "unsafe"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/df-mc/dragonfly/server/cmd"
@@ -17,7 +18,6 @@ import (
 	"github.com/df-mc/dragonfly/server/item/recipe"
 	"github.com/df-mc/dragonfly/server/player/chat"
 	"github.com/df-mc/dragonfly/server/player/debug"
-	"github.com/df-mc/dragonfly/server/player/form"
 	"github.com/df-mc/dragonfly/server/player/hud"
 	"github.com/df-mc/dragonfly/server/player/skin"
 	"github.com/df-mc/dragonfly/server/world"
@@ -36,10 +36,16 @@ type Session struct {
 	conf           Config
 	once, connOnce sync.Once
 
-	ent      *world.EntityHandle
-	conn     Conn
-	handlers map[uint32]packetHandler
-	packets  chan packet.Packet
+	ent     *world.EntityHandle
+	conn    Conn
+	packets chan packet.Packet
+
+	cmdHandler           CommandRequestHandler
+	emoteHandler         EmoteHandler
+	itemStackHandler     ItemStackRequestHandler
+	modalFormHandler     ModalFormResponseHandler
+	npcHandler           NPCRequestHandler
+	loadingScreenHandler ServerBoundLoadingScreenHandler
 
 	currentScoreboard atomic.Pointer[string]
 	currentLines      atomic.Pointer[[]string]
@@ -64,6 +70,9 @@ type Session struct {
 	heldSlot                     *uint32
 	inv, offHand, enderChest, ui *inventory.Inventory
 	armour                       *inventory.Armour
+	invTx                        *world.Tx
+	invC                         Controllable
+	invBound                     bool
 
 	// joinSkin is the first skin that the player joined with. It is sent on
 	// spawn for the player list, but otherwise updated immediately when the
@@ -84,7 +93,7 @@ type Session struct {
 
 	lastChunkPos world.ChunkPos
 
-	recipes map[uint32]recipe.Recipe
+	recipes []recipe.Recipe
 
 	blobMu                sync.Mutex
 	blobs                 map[uint64][]byte
@@ -200,26 +209,17 @@ func (conf Config) New(conn Conn) *Session {
 
 	s := &Session{}
 	*s = Session{
-		openChunkTransactions:  make([]map[uint64]struct{}, 0, 8),
 		closeBackground:        make(chan struct{}),
-		handlers:               map[uint32]packetHandler{},
 		packets:                make(chan packet.Packet, 256),
 		entityRuntimeIDs:       map[*world.EntityHandle]uint64{},
 		entities:               map[uint64]*world.EntityHandle{},
-		hiddenEntities:         map[uuid.UUID]struct{}{},
-		blobs:                  map[uint64][]byte{},
 		chunkRadius:            int32(r),
 		maxChunkRadius:         int32(conf.MaxChunkRadius),
 		emoteChatMuted:         conf.EmoteChatMuted,
 		conn:                   conn,
 		currentEntityRuntimeID: 1,
 		heldSlot:               new(uint32),
-		recipes:                make(map[uint32]recipe.Recipe),
 		conf:                   conf,
-		hudUpdates:             make(map[hud.Element]bool),
-		hiddenHud:              make(map[hud.Element]struct{}),
-		debugShapes:            make(map[int]debug.Shape),
-		debugShapeUpdates:      make([]debugShapeUpdate, 0, 256),
 	}
 	s.viewLayer = world.NewViewLayer(s)
 	s.openedWindow.Store(inventory.New(1, nil))
@@ -236,7 +236,6 @@ func (conf Config) New(conn Conn) *Session {
 		s.br = conf.BlockRegistry
 	}
 
-	s.registerHandlers()
 	s.sendBiomes()
 	groups, items := creativeContent(s.br)
 	s.writePacket(&packet.CreativeContent{Groups: groups, Items: items})
@@ -348,6 +347,9 @@ func (s *Session) close(tx *world.Tx, c Controllable) {
 	_ = s.inv.Close()
 	_ = s.offHand.Close()
 	_ = s.armour.Close()
+	s.invTx = nil
+	s.invC = nil
+	s.invBound = false
 
 	if tx != nil {
 		s.chunkLoader.Close(tx)
@@ -541,7 +543,7 @@ func (s *Session) sendChunks(tx *world.Tx, c Controllable) {
 func (s *Session) handleWorldSwitch(w *world.World, tx *world.Tx, c Controllable) {
 	if s.conn.ClientCacheEnabled() {
 		s.blobMu.Lock()
-		s.blobs = map[uint64][]byte{}
+		s.blobs = nil
 		s.openChunkTransactions = nil
 		s.blobMu.Unlock()
 	}
@@ -559,7 +561,7 @@ func (s *Session) handleWorldSwitch(w *world.World, tx *world.Tx, c Controllable
 // immediately.
 func (s *Session) changeDimension(dim int32, silent bool, c Controllable) {
 	s.changingDimension.Store(true)
-	h := s.handlers[packet.IDServerBoundLoadingScreen].(*ServerBoundLoadingScreenHandler)
+	h := &s.loadingScreenHandler
 	id := h.currentID.Add(1)
 	h.expectedID.Store(id)
 
@@ -592,7 +594,24 @@ func (s *Session) ChunkRadius() int32 {
 // handlePacket handles an incoming packet, processing it accordingly. If the packet had invalid data or was
 // otherwise not valid in its context, an error is returned.
 func (s *Session) handlePacket(pk packet.Packet, tx *world.Tx, c Controllable) (err error) {
-	handler, ok := s.handlers[pk.ID()]
+	var handler packetHandler
+	var ok bool
+	switch pk.ID() {
+	case packet.IDCommandRequest:
+		handler, ok = &s.cmdHandler, true
+	case packet.IDEmote:
+		handler, ok = &s.emoteHandler, true
+	case packet.IDItemStackRequest:
+		handler, ok = &s.itemStackHandler, true
+	case packet.IDModalFormResponse:
+		handler, ok = &s.modalFormHandler, true
+	case packet.IDNPCRequest:
+		handler, ok = &s.npcHandler, true
+	case packet.IDServerBoundLoadingScreen:
+		handler, ok = &s.loadingScreenHandler, true
+	default:
+		handler, ok = defaultHandlers[pk.ID()]
+	}
 	if !ok {
 		s.conf.Log.Debug("unhandled packet", "packet", fmt.Sprintf("%T", pk), "data", fmt.Sprintf("%+v", pk)[1:])
 		return nil
@@ -607,54 +626,45 @@ func (s *Session) handlePacket(pk packet.Packet, tx *world.Tx, c Controllable) (
 	return nil
 }
 
-// registerHandlers registers all packet handlers found in the packetHandler package.
-func (s *Session) registerHandlers() {
-	s.handlers = map[uint32]packetHandler{
-		packet.IDActorEvent:                nil,
-		packet.IDAdventureSettings:         nil, // Deprecated, the client still sends this though.
-		packet.IDAnimate:                   nil,
-		packet.IDAnvilDamage:               nil,
-		packet.IDBlockActorData:            &BlockActorDataHandler{},
-		packet.IDBlockPickRequest:          &BlockPickRequestHandler{},
-		packet.IDBookEdit:                  &BookEditHandler{},
-		packet.IDBossEvent:                 nil,
-		packet.IDClientCacheBlobStatus:     &ClientCacheBlobStatusHandler{},
-		packet.IDCommandRequest:            &CommandRequestHandler{},
-		packet.IDContainerClose:            &ContainerCloseHandler{},
-		packet.IDEmote:                     &EmoteHandler{},
-		packet.IDEmoteList:                 nil,
-		packet.IDFilterText:                nil,
-		packet.IDInteract:                  &InteractHandler{},
-		packet.IDInventoryTransaction:      &InventoryTransactionHandler{},
-		packet.IDItemStackRequest:          &ItemStackRequestHandler{changes: map[byte]map[byte]changeInfo{}, responseChanges: map[int32]map[*inventory.Inventory]map[byte]responseChange{}},
-		packet.IDLecternUpdate:             &LecternUpdateHandler{},
-		packet.IDMobEquipment:              &MobEquipmentHandler{},
-		packet.IDModalFormResponse:         &ModalFormResponseHandler{forms: make(map[uint32]form.Form)},
-		packet.IDMovePlayer:                nil,
-		packet.IDNPCRequest:                &NPCRequestHandler{},
-		packet.IDPlayerAction:              &PlayerActionHandler{},
-		packet.IDPlayerAuthInput:           &PlayerAuthInputHandler{},
-		packet.IDPlayerSkin:                &PlayerSkinHandler{},
-		packet.IDRequestAbility:            &RequestAbilityHandler{},
-		packet.IDRequestChunkRadius:        &RequestChunkRadiusHandler{},
-		packet.IDRespawn:                   &RespawnHandler{},
-		packet.IDSetPlayerFurnaceOptions:   nil,
-		packet.IDSetPlayerInventoryOptions: nil,
-		packet.IDSubChunkRequest:           &SubChunkRequestHandler{},
-		packet.IDText:                      &TextHandler{},
-		packet.IDServerBoundLoadingScreen:  &ServerBoundLoadingScreenHandler{},
-		packet.IDServerBoundDiagnostics:    &ServerBoundDiagnosticsHandler{},
-		// Stonecutter crafting is resolved from the recipe network ID in the
-		// item stack request, so the selected recipe index is not needed.
-		packet.IDServerboundStonecutterSetRecipe:       nil,
-		packet.IDServerboundCursorItemDrag:             nil,
-		packet.IDServerboundMatchmakingCancel:          nil,
-		packet.IDServerboundRegisterAudioContent:       nil,
-		packet.IDChat:                                  nil,
-		packet.IDServerboundRequestOnlineMusicPlayback: nil,
-		packet.IDPlayerToggleArmorVisibilityRequest:    nil,
-		packet.IDVirtualContainerClose:                 nil,
-	}
+var defaultHandlers = map[uint32]packetHandler{
+	packet.IDActorEvent:                nil,
+	packet.IDAdventureSettings:         nil, // Deprecated, the client still sends this though.
+	packet.IDAnimate:                   nil,
+	packet.IDAnvilDamage:               nil,
+	packet.IDBlockActorData:            &BlockActorDataHandler{},
+	packet.IDBlockPickRequest:          &BlockPickRequestHandler{},
+	packet.IDBookEdit:                  &BookEditHandler{},
+	packet.IDBossEvent:                 nil,
+	packet.IDClientCacheBlobStatus:     &ClientCacheBlobStatusHandler{},
+	packet.IDContainerClose:            &ContainerCloseHandler{},
+	packet.IDEmoteList:                 nil,
+	packet.IDFilterText:                nil,
+	packet.IDInteract:                  &InteractHandler{},
+	packet.IDInventoryTransaction:      &InventoryTransactionHandler{},
+	packet.IDLecternUpdate:             &LecternUpdateHandler{},
+	packet.IDMobEquipment:              &MobEquipmentHandler{},
+	packet.IDMovePlayer:                nil,
+	packet.IDPlayerAction:              &PlayerActionHandler{},
+	packet.IDPlayerAuthInput:           &PlayerAuthInputHandler{},
+	packet.IDPlayerSkin:                &PlayerSkinHandler{},
+	packet.IDRequestAbility:            &RequestAbilityHandler{},
+	packet.IDRequestChunkRadius:        &RequestChunkRadiusHandler{},
+	packet.IDRespawn:                   &RespawnHandler{},
+	packet.IDSetPlayerFurnaceOptions:   nil,
+	packet.IDSetPlayerInventoryOptions: nil,
+	packet.IDSubChunkRequest:           &SubChunkRequestHandler{},
+	packet.IDText:                      &TextHandler{},
+	packet.IDServerBoundDiagnostics:    &ServerBoundDiagnosticsHandler{},
+	// Stonecutter crafting is resolved from the recipe network ID in the
+	// item stack request, so the selected recipe index is not needed.
+	packet.IDServerboundStonecutterSetRecipe:       nil,
+	packet.IDServerboundCursorItemDrag:             nil,
+	packet.IDServerboundMatchmakingCancel:          nil,
+	packet.IDServerboundRegisterAudioContent:       nil,
+	packet.IDChat:                                  nil,
+	packet.IDServerboundRequestOnlineMusicPlayback: nil,
+	packet.IDPlayerToggleArmorVisibilityRequest:    nil,
+	packet.IDVirtualContainerClose:                 nil,
 }
 
 // writePacket writes a packet to the session's connection if it is not Nop.
@@ -674,15 +684,43 @@ type actorIdentifier struct {
 	ID string `nbt:"id"`
 }
 
+var (
+	actorIdentifiersMu    sync.RWMutex
+	actorIdentifiersCache = map[string][]byte{}
+)
+
 // sendAvailableEntities sends all registered entities to the player.
 func (s *Session) sendAvailableEntities(w *world.World) {
-	var identifiers []actorIdentifier
-	for _, t := range w.EntityRegistry().Types() {
-		identifiers = append(identifiers, actorIdentifier{ID: t.EncodeEntity()})
+	reg := w.EntityRegistry()
+	key := world_entityRegistryKey(reg)
+	if key != "" {
+		actorIdentifiersMu.RLock()
+		cached, ok := actorIdentifiersCache[key]
+		actorIdentifiersMu.RUnlock()
+		if ok {
+			s.writePacket(&packet.AvailableActorIdentifiers{SerialisedEntityIdentifiers: cached})
+			return
+		}
+	}
+
+	types := reg.Types()
+	identifiers := make([]actorIdentifier, len(types))
+	for i, t := range types {
+		identifiers[i] = actorIdentifier{ID: t.EncodeEntity()}
 	}
 	serialisedEntityData, err := nbt.Marshal(map[string]any{"idlist": identifiers})
 	if err != nil {
 		panic("should never happen")
 	}
+	if key != "" {
+		actorIdentifiersMu.Lock()
+		if _, exists := actorIdentifiersCache[key]; !exists && len(actorIdentifiersCache) < 64 {
+			actorIdentifiersCache[key] = serialisedEntityData
+		}
+		actorIdentifiersMu.Unlock()
+	}
 	s.writePacket(&packet.AvailableActorIdentifiers{SerialisedEntityIdentifiers: serialisedEntityData})
 }
+
+//go:linkname world_entityRegistryKey github.com/df-mc/dragonfly/server/world.entityRegistryKey
+func world_entityRegistryKey(world.EntityRegistry) string

@@ -50,6 +50,7 @@ type Server struct {
 
 	customBlocks     []protocol.BlockEntry
 	customItems      []protocol.ItemEntry
+	allItemEntries   []protocol.ItemEntry
 	customDimensions []protocol.DimensionDefinition
 
 	listeners []Listener
@@ -391,6 +392,7 @@ func (srv *Server) listen(l Listener) {
 func (srv *Server) startListening() {
 	srv.makeBlockEntries()
 	srv.makeItemComponents()
+	srv.makeItemEntries()
 	srv.makeDimensionData()
 
 	srv.wg.Add(len(srv.listeners))
@@ -683,13 +685,44 @@ func vec64To32(vec3 mgl64.Vec3) mgl32.Vec3 {
 	return mgl32.Vec3{float32(vec3[0]), float32(vec3[1]), float32(vec3[2])}
 }
 
-// itemEntries loads a list of all custom item entries of the server, ready to
-// be sent in the StartGame packet.
-func (srv *Server) itemEntries() []protocol.ItemEntry {
-	entries := make([]protocol.ItemEntry, 0, len(vanillaItems))
+// makeItemEntries builds the full list of vanilla and custom item entries once at startup.
+func (srv *Server) makeItemEntries() {
+	entries := make([]protocol.ItemEntry, 0, len(vanillaItemEntries)+len(srv.customItems))
+	entries = append(entries, vanillaItemEntries...)
+	entries = append(entries, srv.customItems...)
+	srv.allItemEntries = entries
+}
 
+// itemEntries returns all item entries of the server, ready to be sent in the StartGame packet.
+func (srv *Server) itemEntries() []protocol.ItemEntry {
+	if srv.allItemEntries != nil {
+		return srv.allItemEntries
+	}
+	entries := make([]protocol.ItemEntry, 0, len(vanillaItemEntries)+len(srv.customItems))
+	entries = append(entries, vanillaItemEntries...)
+	entries = append(entries, srv.customItems...)
+	return entries
+}
+
+var (
+	//go:embed world/vanilla_items.nbt
+	vanillaItemsData   []byte
+	vanillaItemEntries []protocol.ItemEntry
+)
+
+// init reads all item entries from vanilla_items.nbt into a compact slice so the
+// temporary decode map can be reclaimed immediately.
+func init() {
+	vanillaItems := make(map[string]struct {
+		RuntimeID      int32          `nbt:"runtime_id"`
+		ComponentBased bool           `nbt:"component_based"`
+		Version        int32          `nbt:"version"`
+		Data           map[string]any `nbt:"data,omitempty"`
+	})
+	_ = nbt.Unmarshal(vanillaItemsData, &vanillaItems)
+	vanillaItemEntries = make([]protocol.ItemEntry, 0, len(vanillaItems))
 	for name, e := range vanillaItems {
-		entries = append(entries, protocol.ItemEntry{
+		vanillaItemEntries = append(vanillaItemEntries, protocol.ItemEntry{
 			Name:           name,
 			RuntimeID:      int16(e.RuntimeID),
 			ComponentBased: e.ComponentBased,
@@ -697,23 +730,4 @@ func (srv *Server) itemEntries() []protocol.ItemEntry {
 			Data:           e.Data,
 		})
 	}
-	entries = append(entries, srv.customItems...)
-	return entries
-}
-
-var (
-	//go:embed world/vanilla_items.nbt
-	vanillaItemsData []byte
-	vanillaItems     = map[string]struct {
-		RuntimeID      int32          `nbt:"runtime_id"`
-		ComponentBased bool           `nbt:"component_based"`
-		Version        int32          `nbt:"version"`
-		Data           map[string]any `nbt:"data,omitempty"`
-	}{}
-)
-
-// init reads all item entries from the resource JSON, and sets the according
-// values in the runtime ID maps.
-func init() {
-	_ = nbt.Unmarshal(vanillaItemsData, &vanillaItems)
 }

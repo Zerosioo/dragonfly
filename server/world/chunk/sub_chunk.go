@@ -97,9 +97,12 @@ func (sub *SubChunk) SetBlock(x, y, z byte, layer uint8, block uint32) {
 
 // SetBlockLight sets the block light value at a specific position in the sub chunk.
 func (sub *SubChunk) SetBlockLight(x, y, z byte, level uint8) {
-	if ptr := &sub.blockLight[0]; ptr == noLightPtr {
+	if &sub.blockLight[0] == noLightPtr {
+		if level == 0 {
+			return
+		}
 		// Copy the block light as soon as it is changed to create a COW system.
-		sub.blockLight = append([]byte(nil), sub.blockLight...)
+		sub.blockLight = make([]byte, 2048)
 	}
 	index := (uint16(x) << 8) | (uint16(z) << 4) | uint16(y)
 
@@ -116,9 +119,18 @@ func (sub *SubChunk) BlockLight(x, y, z byte) uint8 {
 
 // SetSkyLight sets the skylight value at a specific position in the sub chunk.
 func (sub *SubChunk) SetSkyLight(x, y, z byte, level uint8) {
-	if ptr := &sub.skyLight[0]; ptr == fullLightPtr || ptr == noLightPtr {
-		// Copy the skylight as soon as it is changed to create a COW system.
-		sub.skyLight = append([]byte(nil), sub.skyLight...)
+	if ptr := &sub.skyLight[0]; ptr == fullLightPtr {
+		if level == 15 {
+			return
+		}
+		b := make([]byte, 2048)
+		copy(b, fullLight)
+		sub.skyLight = b
+	} else if ptr == noLightPtr {
+		if level == 0 {
+			return
+		}
+		sub.skyLight = make([]byte, 2048)
 	}
 	index := (uint16(x) << 8) | (uint16(z) << 4) | uint16(y)
 
@@ -136,14 +148,19 @@ func (sub *SubChunk) SkyLight(x, y, z byte) uint8 {
 // Compact cleans the garbage from all block storages that sub chunk contains, so that they may be
 // cleanly written to a database.
 func (sub *SubChunk) compact() {
-	newStorages := make([]*PalettedStorage, 0, len(sub.storages))
+	if len(sub.storages) == 0 {
+		return
+	}
+	n := 0
 	for _, storage := range sub.storages {
 		storage.compact()
 		if len(storage.palette.values) == 1 && storage.palette.values[0] == sub.air {
 			// If the palette has only air in it, it means the storage is empty, so we can ignore it.
 			continue
 		}
-		newStorages = append(newStorages, storage)
+		sub.storages[n] = storage
+		n++
 	}
-	sub.storages = newStorages
+	clear(sub.storages[n:])
+	sub.storages = sub.storages[:n]
 }

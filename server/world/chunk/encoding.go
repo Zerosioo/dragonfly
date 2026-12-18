@@ -41,11 +41,16 @@ var (
 type biomePaletteEncoding struct{}
 
 func (biomePaletteEncoding) encode(buf *bytes.Buffer, v uint32) {
-	_ = binary.Write(buf, binary.LittleEndian, v)
+	var b [4]byte
+	binary.LittleEndian.PutUint32(b[:], v)
+	_, _ = buf.Write(b[:])
 }
 func (biomePaletteEncoding) decode(buf *bytes.Buffer) (uint32, error) {
-	var v uint32
-	return v, binary.Read(buf, binary.LittleEndian, &v)
+	b := buf.Next(4)
+	if len(b) != 4 {
+		return 0, fmt.Errorf("unexpected EOF reading biome palette entry")
+	}
+	return binary.LittleEndian.Uint32(b), nil
 }
 
 // BlockPaletteEncoding implements the encoding of block palettes to disk. It requires a BlockRegistry for converting
@@ -161,7 +166,9 @@ type diskEncoding struct{}
 func (diskEncoding) network() byte { return 0 }
 func (diskEncoding) encodePalette(buf *bytes.Buffer, p *Palette, e paletteEncoding) {
 	if p.size != 0 {
-		_ = binary.Write(buf, binary.LittleEndian, uint32(p.Len()))
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], uint32(p.Len()))
+		_, _ = buf.Write(b[:])
 	}
 	for _, v := range p.values {
 		e.encode(buf, v)
@@ -170,9 +177,11 @@ func (diskEncoding) encodePalette(buf *bytes.Buffer, p *Palette, e paletteEncodi
 func (diskEncoding) decodePalette(buf *bytes.Buffer, blockSize paletteSize, e paletteEncoding) (*Palette, error) {
 	paletteCount := uint32(1)
 	if blockSize != 0 {
-		if err := binary.Read(buf, binary.LittleEndian, &paletteCount); err != nil {
-			return nil, fmt.Errorf("error reading palette entry count: %w", err)
+		b := buf.Next(4)
+		if len(b) != 4 {
+			return nil, fmt.Errorf("error reading palette entry count: unexpected EOF")
 		}
+		paletteCount = binary.LittleEndian.Uint32(b)
 	}
 
 	var err error

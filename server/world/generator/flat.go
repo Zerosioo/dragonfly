@@ -37,20 +37,8 @@ func NewFlatWithRegistry(biome world.Biome, layers []world.Block, br world.Block
 }
 
 // GenerateChunk ...
-func (f Flat) GenerateChunk(pos world.ChunkPos, chunk *chunk.Chunk) {
-	min, max := int16(chunk.Range().Min()), int16(chunk.Range().Max())
-	n := int16(len(f.layers))
-
-	for x := range uint8(16) {
-		for z := range uint8(16) {
-			for y := int16(0); y <= max; y++ {
-				if y < n {
-					chunk.SetBlock(x, min+y, z, 0, f.layers[n-y-1])
-				}
-				chunk.SetBiome(x, min+y, z, f.biome)
-			}
-		}
-	}
+func (f Flat) GenerateChunk(_ world.ChunkPos, chunk *chunk.Chunk) {
+	chunk.FillFlat(f.layers, f.biome)
 }
 
 // DefaultSpawn ...

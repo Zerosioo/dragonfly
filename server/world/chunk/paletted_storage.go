@@ -3,6 +3,8 @@ package chunk
 import (
 	"bytes"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -22,7 +24,9 @@ const (
 type PalettedStorage struct {
 	// bitsPerIndex is the amount of bits required to store one block. The number increases as the block
 	// storage holds more unique block states.
-	bitsPerIndex uint16
+	bitsPerIndex uint8
+	// shared marks an immutable copy-on-write uniform storage shared across sub-chunks.
+	shared bool
 	// filledBitsPerIndex returns the amount of blocks that are actually filled per uint32.
 	filledBitsPerIndex uint16
 	// indexMask is the equivalent of 1 << bitsPerIndex - 1.
@@ -44,20 +48,55 @@ type PalettedStorage struct {
 // The bits per block are calculated using the length of the uint32 slice.
 func newPalettedStorage(indices []uint32, palette *Palette) *PalettedStorage {
 	var (
-		bitsPerIndex       = uint16(len(indices) / uint32BitSize / uint32ByteSize)
+		bitsPerIndex       = uint8(len(indices) / uint32BitSize / uint32ByteSize)
 		indexMask          = (uint32(1) << bitsPerIndex) - 1
 		indicesStart       = (unsafe.Pointer)(unsafe.SliceData(indices))
 		filledBitsPerIndex uint16
 	)
 	if bitsPerIndex != 0 {
-		filledBitsPerIndex = uint32BitSize / bitsPerIndex * bitsPerIndex
+		filledBitsPerIndex = uint32BitSize / uint16(bitsPerIndex) * uint16(bitsPerIndex)
 	}
 	return &PalettedStorage{filledBitsPerIndex: filledBitsPerIndex, indexMask: indexMask, indicesStart: indicesStart, bitsPerIndex: bitsPerIndex, indices: indices, palette: palette}
 }
 
+var (
+	sharedZeroBiome   = newSharedUniformStorage(0)
+	sharedBiomeFast   [256]atomic.Pointer[PalettedStorage]
+	sharedBiomeCustom sync.Map
+)
+
+func init() {
+	sharedBiomeFast[0].Store(sharedZeroBiome)
+}
+
+func newSharedUniformStorage(v uint32) *PalettedStorage {
+	s := emptyStorage(v)
+	s.shared = true
+	return s
+}
+
+func sharedBiomeStorage(biome uint32) *PalettedStorage {
+	if biome < uint32(len(sharedBiomeFast)) {
+		if s := sharedBiomeFast[biome].Load(); s != nil {
+			return s
+		}
+		s := newSharedUniformStorage(biome)
+		if sharedBiomeFast[biome].CompareAndSwap(nil, s) {
+			return s
+		}
+		return sharedBiomeFast[biome].Load()
+	}
+	if s, ok := sharedBiomeCustom.Load(biome); ok {
+		return s.(*PalettedStorage)
+	}
+	s := newSharedUniformStorage(biome)
+	actual, _ := sharedBiomeCustom.LoadOrStore(biome, s)
+	return actual.(*PalettedStorage)
+}
+
 // emptyStorage creates a PalettedStorage filled completely with a value v.
 func emptyStorage(v uint32) *PalettedStorage {
-	return newPalettedStorage([]uint32{}, newPalette(0, []uint32{v}))
+	return newPalettedStorage(nil, newPalette(0, []uint32{v}))
 }
 
 // Clone returns an independent copy of the PalettedStorage.
@@ -121,6 +160,31 @@ func (storage *PalettedStorage) addNew(v uint32) int16 {
 	return index
 }
 
+// paletteOffset computes the uint32 word offset and bit offset within that word for voxel (x, y, z),
+// avoiding hardware integer division.
+func (storage *PalettedStorage) paletteOffset(x, y, z byte) (uint32Offset, bitOffset uint16) {
+	idx := (uint16(x) << 8) | (uint16(z) << 4) | uint16(y)
+	if storage.filledBitsPerIndex == 32 {
+		offset := idx * uint16(storage.bitsPerIndex)
+		return offset >> 5, offset & 31
+	}
+	switch storage.bitsPerIndex {
+	case 3:
+		uint32Offset = uint16((uint32(idx) * 6554) >> 16)
+		bitOffset = (idx - uint32Offset*10) * 3
+	case 5:
+		uint32Offset = uint16((uint32(idx) * 10923) >> 16)
+		bitOffset = (idx - uint32Offset*6) * 5
+	case 6:
+		uint32Offset = uint16((uint32(idx) * 13108) >> 16)
+		bitOffset = (idx - uint32Offset*5) * 6
+	default:
+		offset := idx * uint16(storage.bitsPerIndex)
+		uint32Offset, bitOffset = offset/storage.filledBitsPerIndex, offset%storage.filledBitsPerIndex
+	}
+	return uint32Offset, bitOffset
+}
+
 // paletteIndex looks up the Palette index at a given x, y and z value in the PalettedStorage. This palette
 // index is not the value at this offset, but merely an index in the Palette pointing to a value.
 func (storage *PalettedStorage) paletteIndex(x, y, z byte) uint16 {
@@ -131,9 +195,7 @@ func (storage *PalettedStorage) paletteIndex(x, y, z byte) uint16 {
 		// by biomes.
 		return 0
 	}
-	offset := ((uint16(x) << 8) | (uint16(z) << 4) | uint16(y)) * storage.bitsPerIndex
-	uint32Offset, bitOffset := offset/storage.filledBitsPerIndex, offset%storage.filledBitsPerIndex
-
+	uint32Offset, bitOffset := storage.paletteOffset(x, y, z)
 	w := *(*uint32)(unsafe.Pointer(uintptr(storage.indicesStart) + uintptr(uint32Offset<<2)))
 	return uint16((w >> bitOffset) & storage.indexMask)
 }
@@ -144,9 +206,7 @@ func (storage *PalettedStorage) setPaletteIndex(x, y, z byte, i uint16) {
 	if storage.bitsPerIndex == 0 {
 		return
 	}
-	offset := ((uint16(x) << 8) | (uint16(z) << 4) | uint16(y)) * storage.bitsPerIndex
-	uint32Offset, bitOffset := offset/storage.filledBitsPerIndex, offset%storage.filledBitsPerIndex
-
+	uint32Offset, bitOffset := storage.paletteOffset(x, y, z)
 	ptr := (*uint32)(unsafe.Pointer(uintptr(storage.indicesStart) + uintptr(uint32Offset<<2)))
 	*ptr = (*ptr &^ (storage.indexMask << bitOffset)) | (uint32(i) << bitOffset)
 }
@@ -159,7 +219,24 @@ func (storage *PalettedStorage) resize(newPaletteSize paletteSize) {
 		return // Don't resize if the size is already equal.
 	}
 	// Keep the palette while allocating words at the new width.
-	newStorage := newPalettedStorage(make([]uint32, newPaletteSize.uint32s()), storage.palette)
+	indices := make([]uint32, newPaletteSize.uint32s())
+	var (
+		bitsPerIndex       = uint8(len(indices) / uint32BitSize / uint32ByteSize)
+		indexMask          = (uint32(1) << bitsPerIndex) - 1
+		indicesStart       = (unsafe.Pointer)(unsafe.SliceData(indices))
+		filledBitsPerIndex uint16
+	)
+	if bitsPerIndex != 0 {
+		filledBitsPerIndex = uint32BitSize / uint16(bitsPerIndex) * uint16(bitsPerIndex)
+	}
+	newStorage := PalettedStorage{
+		filledBitsPerIndex: filledBitsPerIndex,
+		indexMask:          indexMask,
+		indicesStart:       indicesStart,
+		bitsPerIndex:       bitsPerIndex,
+		indices:            indices,
+		palette:            storage.palette,
+	}
 	// A zero-bit storage's implicit indices already match the zero-filled allocation.
 	if storage.bitsPerIndex != 0 {
 		for x := byte(0); x < 16; x++ {
@@ -171,14 +248,14 @@ func (storage *PalettedStorage) resize(newPaletteSize paletteSize) {
 		}
 	}
 	// Set the new storage.
-	*storage = *newStorage
+	*storage = newStorage
 }
 
 // compact clears unused indexes in the palette by scanning for usages in the PalettedStorage. This is a
 // relatively heavy task which should only happen right before the sub chunk holding this PalettedStorage is
 // saved to disk. compact also shrinks the palette size if possible.
 func (storage *PalettedStorage) compact() {
-	if storage.palette.Len() == 0 {
+	if storage.shared || storage.palette.Len() == 0 {
 		return
 	}
 	if storage.palette.Len() == 1 {
@@ -193,7 +270,13 @@ func (storage *PalettedStorage) compact() {
 		return
 	}
 
-	usedIndices := make([]bool, storage.palette.Len())
+	var usedBuf [64]bool
+	var usedIndices []bool
+	if storage.palette.Len() <= len(usedBuf) {
+		usedIndices = usedBuf[:storage.palette.Len()]
+	} else {
+		usedIndices = make([]bool, storage.palette.Len())
+	}
 	for x := byte(0); x < 16; x++ {
 		for y := byte(0); y < 16; y++ {
 			for z := byte(0); z < 16; z++ {

@@ -97,6 +97,9 @@ type playerData struct {
 	portalTravel *entity.PortalTravelComputer
 
 	collidedVertically, collidedHorizontally bool
+	collisionBoxes                           []cube.BBox
+	curPlayer                                *Player
+	slotBound                                bool
 
 	breaking          bool
 	breakingPos       cube.Pos
@@ -2963,19 +2966,30 @@ func (p *Player) checkBlockCollisions(vel mgl64.Vec3) {
 	minX, minY, minZ := int(math.Floor(low[0])), int(math.Floor(low[1])), int(math.Floor(low[2]))
 	maxX, maxY, maxZ := int(math.Ceil(high[0])), int(math.Ceil(high[1])), int(math.Ceil(high[2]))
 
-	// A prediction of one BBox per block, plus an additional 2, in case
-	blocks := make([]cube.BBox, 0, (maxX-minX)*(maxY-minY)*(maxZ-minZ)+2)
+	air := p.tx.World().BlockRegistry().Air()
+	blocks := p.collisionBoxes[:0]
 	for y := minY; y <= maxY; y++ {
 		for x := minX; x <= maxX; x++ {
 			for z := minZ; z <= maxZ; z++ {
 				pos := cube.Pos{x, y, z}
-				boxes := p.tx.Block(pos).Model().BBox(pos, p.tx)
-				for _, box := range boxes {
-					blocks = append(blocks, box.Translate(pos.Vec3()))
+				b := p.tx.Block(pos)
+				if b == air {
+					continue
+				}
+				switch m := b.Model().(type) {
+				case model.Solid:
+					blocks = append(blocks, cube.Box(float64(x), float64(y), float64(z), float64(x+1), float64(y+1), float64(z+1)))
+				case model.Empty:
+					continue
+				default:
+					for _, box := range m.BBox(pos, p.tx) {
+						blocks = append(blocks, box.Translate(pos.Vec3()))
+					}
 				}
 			}
 		}
 	}
+	p.collisionBoxes = blocks
 
 	// epsilon is the epsilon used for thresholds for change used for change in position and velocity.
 	const epsilon = 0.001
@@ -3057,15 +3071,29 @@ func (p *Player) checkOnGround(deltaPos mgl64.Vec3) bool {
 	box := Type.BBox(p).Translate(p.Position()).Extend(mgl64.Vec3{0, -0.05}).Extend(deltaPos.Mul(-1.0))
 	b := box.Grow(1)
 
+	air := p.tx.World().BlockRegistry().Air()
 	epsilon := mgl64.Vec3{mgl64.Epsilon, mgl64.Epsilon, mgl64.Epsilon}
 	low, high := cube.PosFromVec3(b.Min().Add(epsilon)), cube.PosFromVec3(b.Max().Sub(epsilon))
 	for x := low[0]; x <= high[0]; x++ {
 		for z := low[2]; z <= high[2]; z++ {
 			for y := low[1]; y < high[1]; y++ {
 				pos := cube.Pos{x, y, z}
-				for _, bb := range p.tx.Block(pos).Model().BBox(pos, p.tx) {
-					if bb.Translate(pos.Vec3()).IntersectsWith(box) {
+				bl := p.tx.Block(pos)
+				if bl == air {
+					continue
+				}
+				switch m := bl.Model().(type) {
+				case model.Solid:
+					if cube.Box(float64(x), float64(y), float64(z), float64(x+1), float64(y+1), float64(z+1)).IntersectsWith(box) {
 						return true
+					}
+				case model.Empty:
+					continue
+				default:
+					for _, bb := range m.BBox(pos, p.tx) {
+						if bb.Translate(pos.Vec3()).IntersectsWith(box) {
+							return true
+						}
 					}
 				}
 			}

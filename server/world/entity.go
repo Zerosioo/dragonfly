@@ -1,14 +1,17 @@
 package world
 
 import (
+	"cmp"
 	"encoding/binary"
 	"io"
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "unsafe"
 
 	"github.com/df-mc/dragonfly/server/block/cube"
 	"github.com/go-gl/mathgl/mgl64"
@@ -482,8 +485,10 @@ type HealingSource interface {
 // EntityRegistry is a mapping that EntityTypes may be registered to. It is used
 // for loading entities from disk in a World's Provider.
 type EntityRegistry struct {
-	conf EntityRegistryConfig
-	ent  map[string]EntityType
+	conf  EntityRegistryConfig
+	ent   map[string]EntityType
+	types []EntityType
+	key   string
 }
 
 // EntityRegistryConfig holds functions used by the block and item packages to
@@ -531,14 +536,26 @@ type ArrowSpawnConfig struct {
 // New creates an EntityRegistry using conf and the EntityTypes passed.
 func (conf EntityRegistryConfig) New(ent []EntityType) EntityRegistry {
 	m := make(map[string]EntityType, len(ent))
+	types := make([]EntityType, 0, len(ent))
 	for _, e := range ent {
 		name := e.EncodeEntity()
 		if _, ok := m[name]; ok {
 			panic("cannot register the same entity (" + name + ") twice")
 		}
 		m[name] = e
+		types = append(types, e)
 	}
-	return EntityRegistry{conf: conf, ent: m}
+	slices.SortFunc(types, func(a, b EntityType) int {
+		return cmp.Compare(a.EncodeEntity(), b.EncodeEntity())
+	})
+	var key strings.Builder
+	for i, e := range types {
+		if i > 0 {
+			key.WriteByte(0)
+		}
+		key.WriteString(e.EncodeEntity())
+	}
+	return EntityRegistry{conf: conf, ent: m, types: types, key: key.String()}
 }
 
 // Config returns the EntityRegistryConfig that was used to create the
@@ -556,7 +573,17 @@ func (reg EntityRegistry) Lookup(name string) (EntityType, bool) {
 
 // Types returns all EntityTypes passed upon construction of the EntityRegistry.
 func (reg EntityRegistry) Types() []EntityType {
-	return slices.Collect(maps.Values(reg.ent))
+	if len(reg.types) != len(reg.ent) {
+		return slices.Collect(maps.Values(reg.ent))
+	}
+	return slices.Clone(reg.types)
+}
+
+// entityRegistryKey returns a canonical cache key for the EntityTypes in reg.
+//
+//go:linkname entityRegistryKey github.com/df-mc/dragonfly/server/world.entityRegistryKey
+func entityRegistryKey(reg EntityRegistry) string {
+	return reg.key
 }
 
 func readVec3(x map[string]any, k string) mgl64.Vec3 {

@@ -435,6 +435,9 @@ func (h *ItemStackRequestHandler) setItemInSlot(slot protocol.StackRequestSlotIn
 		DurabilityCorrection: int32(i.MaxDurability() - i.Durability()),
 	}
 
+	if h.changes == nil {
+		h.changes = map[byte]map[byte]changeInfo{}
+	}
 	if h.changes[slot.Container.ContainerID] == nil {
 		h.changes[slot.Container.ContainerID] = map[byte]changeInfo{}
 	}
@@ -443,6 +446,9 @@ func (h *ItemStackRequestHandler) setItemInSlot(slot protocol.StackRequestSlotIn
 		before: before,
 	}
 
+	if h.responseChanges == nil {
+		h.responseChanges = map[int32]map[*inventory.Inventory]map[byte]responseChange{}
+	}
 	if h.responseChanges[h.currentRequest] == nil {
 		h.responseChanges[h.currentRequest] = map[*inventory.Inventory]map[byte]responseChange{}
 	}
@@ -474,7 +480,7 @@ func (h *ItemStackRequestHandler) resolve(id int32, s *Session) {
 		ContainerInfo: info,
 	}}})
 
-	h.changes = map[byte]map[byte]changeInfo{}
+	clear(h.changes)
 	h.pendingResults = nil
 }
 
@@ -495,7 +501,7 @@ func (h *ItemStackRequestHandler) reject(id int32, s *Session, tx *world.Tx) {
 		}
 	}
 
-	h.changes = map[byte]map[byte]changeInfo{}
+	clear(h.changes)
 	h.pendingResults = nil
 }
 

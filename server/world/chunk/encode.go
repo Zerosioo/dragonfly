@@ -15,11 +15,19 @@ const (
 	CurrentBlockVersion int32 = 18168865
 )
 
+type encodeScratch struct {
+	buf     *bytes.Buffer
+	scratch []byte
+}
+
 var (
-	// pool is used to pool byte buffers used for encoding chunks.
+	// pool is used to pool byte buffers and encode scratch slices used for encoding chunks.
 	pool = sync.Pool{
 		New: func() any {
-			return bytes.NewBuffer(make([]byte, 0, 1024))
+			return &encodeScratch{
+				buf:     bytes.NewBuffer(make([]byte, 0, 1024)),
+				scratch: make([]byte, 0, 1024),
+			}
 		},
 	}
 )
@@ -57,56 +65,67 @@ func Encode(c *Chunk, e Encoding) SerialisedData {
 // EncodeSubChunk encodes a sub-chunk from a chunk into bytes. An Encoding may be passed to encode either for network or
 // disk purposed, the most notable difference being that the network encoding generally uses varints and no NBT.
 func EncodeSubChunk(c *Chunk, e Encoding, ind int) []byte {
-	buf := pool.Get().(*bytes.Buffer)
+	es := pool.Get().(*encodeScratch)
+	buf := es.buf
 	defer func() {
 		buf.Reset()
-		pool.Put(buf)
+		pool.Put(es)
 	}()
 
 	s := c.sub[ind]
-	_, _ = buf.Write([]byte{SubChunkVersion, byte(len(s.storages)), uint8(ind + (c.r[0] >> 4))})
+	_ = buf.WriteByte(SubChunkVersion)
+	_ = buf.WriteByte(byte(len(s.storages)))
+	_ = buf.WriteByte(uint8(ind + (c.r[0] >> 4)))
 	for _, storage := range s.storages {
-		encodePalettedStorage(buf, storage, nil, e, BlockPaletteEncoding{Blocks: c.br})
+		es.scratch = encodePalettedStorage(buf, storage, nil, e, BlockPaletteEncoding{Blocks: c.br}, es.scratch)
 	}
 	sub := make([]byte, buf.Len())
-	_, _ = buf.Read(sub)
+	copy(sub, buf.Bytes())
 	return sub
 }
 
 // EncodeBiomes encodes the biomes of a chunk into bytes. An Encoding may be passed to encode either for network or
 // disk purposed, the most notable difference being that the network encoding generally uses varints and no NBT.
 func EncodeBiomes(c *Chunk, e Encoding) []byte {
-	buf := pool.Get().(*bytes.Buffer)
+	es := pool.Get().(*encodeScratch)
+	buf := es.buf
 	defer func() {
 		buf.Reset()
-		pool.Put(buf)
+		pool.Put(es)
 	}()
 
 	var previous *PalettedStorage
 	for _, b := range c.biomes {
-		encodePalettedStorage(buf, b, previous, e, BiomePaletteEncoding)
+		es.scratch = encodePalettedStorage(buf, b, previous, e, BiomePaletteEncoding, es.scratch)
 		previous = b
 	}
 	biomes := make([]byte, buf.Len())
-	_, _ = buf.Read(biomes)
+	copy(biomes, buf.Bytes())
 	return biomes
 }
 
 // encodePalettedStorage encodes a PalettedStorage into a bytes.Buffer. The Encoding passed is used to write the Palette
 // of the PalettedStorage.
-func encodePalettedStorage(buf *bytes.Buffer, storage, previous *PalettedStorage, e Encoding, pe paletteEncoding) {
+func encodePalettedStorage(buf *bytes.Buffer, storage, previous *PalettedStorage, e Encoding, pe paletteEncoding, scratch []byte) []byte {
 	if storage.Equal(previous) {
-		_, _ = buf.Write([]byte{0x7f<<1 | e.network()})
-		return
+		_ = buf.WriteByte(0x7f<<1 | e.network())
+		return scratch
 	}
-	b := make([]byte, len(storage.indices)*4+1)
-	b[0] = byte(storage.bitsPerIndex<<1) | e.network()
+	need := len(storage.indices)*4 + 1
+	if cap(scratch) < need {
+		scratch = make([]byte, need)
+	} else {
+		scratch = scratch[:need]
+	}
+	scratch[0] = byte(storage.bitsPerIndex<<1) | e.network()
 
 	for i, v := range storage.indices {
 		// Explicitly don't use the binary package to greatly improve performance of writing the uint32s.
-		b[i*4+1], b[i*4+2], b[i*4+3], b[i*4+4] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
+		base := i*4 + 1
+		scratch[base], scratch[base+1], scratch[base+2], scratch[base+3] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
 	}
-	_, _ = buf.Write(b)
+	_, _ = buf.Write(scratch)
 
 	e.encodePalette(buf, storage.palette, pe)
+	return scratch
 }

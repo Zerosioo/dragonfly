@@ -115,11 +115,36 @@ type RedstoneNonConductive interface {
 type redstoneEngine struct {
 	currentTick       int64
 	dirty             map[cube.Pos]redstoneDirty
+	dirtyScratch      map[cube.Pos]redstoneDirty
 	power             map[cube.Pos]int
 	output            map[cube.Pos]int
 	evaluating        map[cube.Pos]struct{}
 	suppressedSources map[cube.Pos]int
 	torchBurnout      map[cube.Pos]redstoneTorchBurnout
+
+	// Reusable per-tick scratch buffers owned by tick().
+	candidates        []cube.Pos
+	dirtyList         []redstoneDirtyEntry
+	nodes             []redstoneNode
+	edges             []redstoneEdge
+	seen              map[cube.Pos]struct{}
+	regionQueue       []cube.Pos
+	nodeIndex         map[cube.Pos]int
+	checkedScratch    map[cube.Pos]struct{}
+	powers            []int
+	powerQueue        []int
+	sources           []RedstonePowerSource
+	relayers          []RedstonePowerRelayer
+	adjOffsets        []int
+	adjCursor         []int
+	adjEdges          []redstoneEdge
+	scratchNeighbours []cube.Pos
+	scratchConnected  []cube.Pos
+}
+
+type redstoneDirtyEntry struct {
+	pos cube.Pos
+	d   redstoneDirty
 }
 
 // redstoneDirty records why a position needs redstone evaluation.
@@ -155,6 +180,7 @@ type redstoneGraph struct {
 // redstoneNode represents one redstone-relevant block in a compiled graph.
 type redstoneNode struct {
 	pos    cube.Pos
+	b      Block
 	source bool
 	sink   bool
 }
@@ -276,14 +302,36 @@ func (e *redstoneEngine) tick(tx *Tx, tick int64) {
 		return
 	}
 	e.currentTick = tick
-	dirty := maps.Clone(e.dirty)
-	clear(e.dirty)
 
-	candidates := slices.Collect(maps.Keys(dirty))
+	dirty := e.dirty
+	nextDirty := e.dirtyScratch
+	if nextDirty == nil {
+		nextDirty = make(map[cube.Pos]redstoneDirty, len(dirty))
+	} else {
+		clear(nextDirty)
+	}
+	e.dirty = nextDirty
+	e.dirtyScratch = nil
+	defer func() {
+		clear(dirty)
+		e.dirtyScratch = dirty
+	}()
+
+	candidates := e.candidates[:0]
+	for pos := range dirty {
+		candidates = append(candidates, pos)
+	}
 	slices.SortFunc(candidates, compareBlockPos)
+	e.candidates = candidates
+
+	dirtyList := e.dirtyList[:0]
+	for _, pos := range candidates {
+		dirtyList = append(dirtyList, redstoneDirtyEntry{pos: pos, d: dirty[pos]})
+	}
+	e.dirtyList = dirtyList
 
 	graph := e.compile(tx, candidates)
-	cancelledSources, checkedSources := e.updateGraphSources(tx, graph, dirty)
+	cancelledSources, checkedSources := e.updateGraphSources(tx, graph, dirty, dirtyList)
 	previousSuppressed := e.suppressedSources
 	e.suppressedSources = cancelledSources
 	defer func() {
@@ -292,42 +340,42 @@ func (e *redstoneEngine) tick(tx *Tx, tick int64) {
 
 	powers := e.graphPower(tx, graph)
 	for i, node := range graph.nodes {
-		d := redstoneDirtyContext(dirty, node.pos)
-		if node.sink {
-			e.update(tx, node.pos, d, powers[i])
+		if !node.sink {
+			continue
 		}
+		d := redstoneDirtyContext(dirty, dirtyList, node.pos)
+		e.update(tx, node.pos, d, powers[i])
 	}
 	for _, node := range graph.nodes {
+		if !node.source {
+			continue
+		}
 		if _, ok := checkedSources[node.pos]; ok {
 			continue
 		}
-		d := redstoneDirtyContext(dirty, node.pos)
-		if node.source {
-			e.updateSource(tx, node.pos, d)
-		}
+		d := redstoneDirtyContext(dirty, dirtyList, node.pos)
+		e.updateSource(tx, node.pos, d)
 	}
 }
 
 // redstoneDirtyContext returns the direct dirty context for pos, or the nearest dirty context that pulled pos into
 // the current graph. Graph compilation intentionally includes connected blocks that are not dirty themselves.
-func redstoneDirtyContext(dirty map[cube.Pos]redstoneDirty, pos cube.Pos) redstoneDirty {
+func redstoneDirtyContext(dirty map[cube.Pos]redstoneDirty, dirtyList []redstoneDirtyEntry, pos cube.Pos) redstoneDirty {
 	if d, ok := dirty[pos]; ok {
 		return d
 	}
-	var (
-		bestPos  cube.Pos
-		best     redstoneDirty
-		bestDist int
-		ok       bool
-	)
-	for dirtyPos, d := range dirty {
-		dist := redstoneManhattanDistance(pos, dirtyPos)
-		if !ok || dist < bestDist || (dist == bestDist && compareBlockPos(dirtyPos, bestPos) < 0) {
-			bestPos, best, bestDist, ok = dirtyPos, d, dist, true
-		}
-	}
-	if !ok {
+	if len(dirtyList) == 0 {
 		return redstoneDirty{changed: pos, hasChanged: true, source: pos, hasSource: true, cause: RedstoneUpdateCauseCompilerRebuild}
+	}
+	// dirtyList is already sorted by compareBlockPos, so strict `< bestDist` preserves compareBlockPos tie-breaking.
+	best := dirtyList[0].d
+	bestDist := redstoneManhattanDistance(pos, dirtyList[0].pos)
+	for i := 1; i < len(dirtyList); i++ {
+		dist := redstoneManhattanDistance(pos, dirtyList[i].pos)
+		if dist < bestDist {
+			bestDist = dist
+			best = dirtyList[i].d
+		}
 	}
 	return best
 }
@@ -370,45 +418,48 @@ func abs(v int) int {
 
 // compile builds a deterministic graph around the candidate positions.
 func (e *redstoneEngine) compile(tx *Tx, candidates []cube.Pos) redstoneGraph {
-	nodes := make([]redstoneNode, 0, len(candidates))
-	seen := make(map[cube.Pos]struct{}, len(candidates)*2)
+	nodes := e.nodes[:0]
+	seen := e.seen
+	if seen == nil {
+		seen = make(map[cube.Pos]struct{}, len(candidates)*2)
+		e.seen = seen
+	} else {
+		clear(seen)
+	}
 	for _, pos := range candidates {
 		nodeCount := len(nodes)
 		e.compileRegion(tx, pos, seen, &nodes)
 		if len(nodes) == nodeCount {
-			e.compileAdjacentRedstone(tx, pos, seen, &nodes)
+			e.compileAdjacentRedstone(tx, pos, nil, seen, &nodes)
 		}
 	}
 	for i := 0; i < len(nodes); i++ {
-		e.compileAdjacentRedstone(tx, nodes[i].pos, seen, &nodes)
+		e.compileAdjacentRedstone(tx, nodes[i].pos, nodes[i].b, seen, &nodes)
 	}
 	slices.SortFunc(nodes, func(a, b redstoneNode) int {
 		return compareBlockPos(a.pos, b.pos)
 	})
+	e.nodes = nodes
 	edges := e.compileEdges(tx, nodes)
 	return redstoneGraph{nodes: nodes, edges: edges}
 }
 
 // compileAdjacentRedstone adds redstone blocks that can interact with pos directly or through an adjacent conductor.
-func (e *redstoneEngine) compileAdjacentRedstone(tx *Tx, pos cube.Pos, seen map[cube.Pos]struct{}, nodes *[]redstoneNode) {
-	if b, ok := tx.World().blockLoaded(pos); ok && e.redstoneBlockMayConduct(tx, pos, b) {
-		pos.Neighbours(func(neighbour cube.Pos) {
-			if b, ok := tx.World().blockLoaded(neighbour); ok && isRedstoneRelevant(b) {
-				e.compileRegion(tx, neighbour, seen, nodes)
-			}
-		}, tx.Range())
-	}
+func (e *redstoneEngine) compileAdjacentRedstone(tx *Tx, pos cube.Pos, _ Block, seen map[cube.Pos]struct{}, nodes *[]redstoneNode) {
 	pos.Neighbours(func(neighbour cube.Pos) {
 		b, ok := tx.World().blockLoaded(neighbour)
 		if !ok {
 			return
 		}
-		if isRedstoneRelevant(b) {
+		if _, visited := seen[neighbour]; !visited && isRedstoneRelevant(b) {
 			e.compileRegion(tx, neighbour, seen, nodes)
 		}
 		if e.redstoneBlockMayConduct(tx, neighbour, b) {
 			neighbour.Neighbours(func(conductedNeighbour cube.Pos) {
-				if b, ok := tx.World().blockLoaded(conductedNeighbour); ok && isRedstoneRelevant(b) {
+				if _, visited := seen[conductedNeighbour]; visited {
+					return
+				}
+				if cb, ok := tx.World().blockLoaded(conductedNeighbour); ok && isRedstoneRelevant(cb) {
 					e.compileRegion(tx, conductedNeighbour, seen, nodes)
 				}
 			}, tx.Range())
@@ -431,10 +482,9 @@ func (e *redstoneEngine) compileRegion(tx *Tx, pos cube.Pos, seen map[cube.Pos]s
 	if _, ok := seen[pos]; ok || pos.OutOfBounds(tx.Range()) {
 		return
 	}
-	queue := []cube.Pos{pos}
-	for len(queue) != 0 {
-		p := queue[0]
-		queue = queue[1:]
+	queue := append(e.regionQueue[:0], pos)
+	for head := 0; head < len(queue); head++ {
+		p := queue[head]
 		if _, ok := seen[p]; ok || p.OutOfBounds(tx.Range()) {
 			continue
 		}
@@ -450,6 +500,7 @@ func (e *redstoneEngine) compileRegion(tx *Tx, pos cube.Pos, seen map[cube.Pos]s
 		}
 		*nodes = append(*nodes, redstoneNode{
 			pos:    p,
+			b:      b,
 			source: source,
 			sink:   consumer || action,
 		})
@@ -457,11 +508,15 @@ func (e *redstoneEngine) compileRegion(tx *Tx, pos cube.Pos, seen map[cube.Pos]s
 			continue
 		}
 		for _, neighbour := range e.redstoneRelayerConnectedPositions(tx, p, b) {
-			if b, ok := tx.World().blockLoaded(neighbour); ok && isRedstoneRelevant(b) {
+			if _, ok := seen[neighbour]; ok {
+				continue
+			}
+			if nb, ok := tx.World().blockLoaded(neighbour); ok && isRedstoneRelevant(nb) {
 				queue = append(queue, neighbour)
 			}
 		}
 	}
+	e.regionQueue = queue[:0]
 }
 
 // update applies a computed input power to a consumer or action block.
@@ -510,26 +565,25 @@ func (e *redstoneEngine) update(tx *Tx, pos cube.Pos, d redstoneDirty, newPower 
 }
 
 // updateGraphSources updates non-relayer source outputs before graph propagation.
-func (e *redstoneEngine) updateGraphSources(tx *Tx, graph redstoneGraph, dirty map[cube.Pos]redstoneDirty) (map[cube.Pos]int, map[cube.Pos]struct{}) {
+func (e *redstoneEngine) updateGraphSources(tx *Tx, graph redstoneGraph, dirty map[cube.Pos]redstoneDirty, dirtyList []redstoneDirtyEntry) (map[cube.Pos]int, map[cube.Pos]struct{}) {
 	var cancelled map[cube.Pos]int
-	var checked map[cube.Pos]struct{}
+	checked := e.checkedScratch
+	if checked == nil {
+		checked = make(map[cube.Pos]struct{}, 16)
+		e.checkedScratch = checked
+	} else {
+		clear(checked)
+	}
 	for _, node := range graph.nodes {
 		if !node.source {
 			continue
 		}
-		b, ok := tx.World().blockLoaded(node.pos)
-		if !ok {
+		if _, ok := node.b.(RedstonePowerRelayer); ok {
 			continue
-		}
-		if _, ok := b.(RedstonePowerRelayer); ok {
-			continue
-		}
-		if checked == nil {
-			checked = make(map[cube.Pos]struct{})
 		}
 		checked[node.pos] = struct{}{}
 
-		d := redstoneDirtyContext(dirty, node.pos)
+		d := redstoneDirtyContext(dirty, dirtyList, node.pos)
 		if !e.updateSource(tx, node.pos, d) {
 			if cancelled == nil {
 				cancelled = make(map[cube.Pos]int)
@@ -758,42 +812,90 @@ func (e *redstoneEngine) sourcePower(pos cube.Pos, tx *Tx) int {
 
 // graphPower computes propagated graph power for every graph node.
 func (e *redstoneEngine) graphPower(tx *Tx, graph redstoneGraph) []int {
-	powers := make([]int, len(graph.nodes))
-	if len(graph.nodes) == 0 {
+	n := len(graph.nodes)
+	if cap(e.powers) < n {
+		e.powers = make([]int, n)
+	} else {
+		e.powers = e.powers[:n]
+		clear(e.powers)
+	}
+	powers := e.powers
+	if n == 0 {
 		return powers
 	}
 
-	index := make(map[cube.Pos]int, len(graph.nodes))
-	sources := make([]RedstonePowerSource, len(graph.nodes))
-	relayers := make([]RedstonePowerRelayer, len(graph.nodes))
-	edges := make([][]redstoneEdge, len(graph.nodes))
-	for i, node := range graph.nodes {
-		index[node.pos] = i
-		if b, ok := tx.World().blockLoaded(node.pos); ok {
-			sources[i], _ = b.(RedstonePowerSource)
-			relayers[i], _ = b.(RedstonePowerRelayer)
+	index := e.nodeIndex
+	if len(index) != n {
+		if index == nil {
+			index = make(map[cube.Pos]int, n)
+			e.nodeIndex = index
+		} else {
+			clear(index)
 		}
+		for i, node := range graph.nodes {
+			index[node.pos] = i
+		}
+	}
+
+	if cap(e.sources) < n {
+		e.sources = make([]RedstonePowerSource, n)
+		e.relayers = make([]RedstonePowerRelayer, n)
+	} else {
+		e.sources = e.sources[:n]
+		e.relayers = e.relayers[:n]
+	}
+	sources := e.sources
+	relayers := e.relayers
+	for i, node := range graph.nodes {
+		sources[i], _ = node.b.(RedstonePowerSource)
+		relayers[i], _ = node.b.(RedstonePowerRelayer)
+	}
+
+	if cap(e.adjOffsets) < n+1 {
+		e.adjOffsets = make([]int, n+1)
+	} else {
+		e.adjOffsets = e.adjOffsets[:n+1]
+		clear(e.adjOffsets)
+	}
+	if cap(e.adjCursor) < n {
+		e.adjCursor = make([]int, n)
+	} else {
+		e.adjCursor = e.adjCursor[:n]
+	}
+	m := len(graph.edges)
+	if cap(e.adjEdges) < m {
+		e.adjEdges = make([]redstoneEdge, m)
+	} else {
+		e.adjEdges = e.adjEdges[:m]
+	}
+	adjOffsets := e.adjOffsets
+	adjCursor := e.adjCursor
+	adjEdges := e.adjEdges
+	for _, edge := range graph.edges {
+		adjOffsets[edge.from+1]++
+	}
+	for i := 0; i < n; i++ {
+		adjOffsets[i+1] += adjOffsets[i]
+		adjCursor[i] = adjOffsets[i]
 	}
 	for _, edge := range graph.edges {
-		edges[edge.from] = append(edges[edge.from], edge)
+		dst := adjCursor[edge.from]
+		adjEdges[dst] = edge
+		adjCursor[edge.from] = dst + 1
 	}
 
-	queue := make([]int, 0, len(graph.nodes))
-	push := func(i, power int) {
-		power = ClampRedstonePower(power)
-		if power <= powers[i] {
-			return
-		}
-		powers[i] = power
-		queue = append(queue, i)
-	}
-
+	queue := e.powerQueue[:0]
 	for i, node := range graph.nodes {
+		var power int
 		if node.sink && relayers[i] == nil {
-			push(i, e.conductedActivationPower(node.pos, tx))
-			continue
+			power = ClampRedstonePower(e.conductedActivationPower(node.pos, tx))
+		} else {
+			power = ClampRedstonePower(e.conductedStrongPower(node.pos, tx))
 		}
-		push(i, e.conductedStrongPower(node.pos, tx))
+		if power > powers[i] {
+			powers[i] = power
+			queue = append(queue, i)
+		}
 	}
 
 	for i, source := range sources {
@@ -809,7 +911,10 @@ func (e *redstoneEngine) graphPower(tx *Tx, graph redstoneGraph) []int {
 				continue
 			}
 			power := ClampRedstonePower(e.redstonePower(source, pos, tx, face))
-			push(j, power)
+			if power > powers[j] {
+				powers[j] = power
+				queue = append(queue, j)
+			}
 		}
 	}
 
@@ -818,10 +923,16 @@ func (e *redstoneEngine) graphPower(tx *Tx, graph redstoneGraph) []int {
 		if relayers[i] == nil {
 			continue
 		}
-		for _, edge := range edges[i] {
-			push(edge.to, powers[i]-edge.weight)
+		pi := powers[i]
+		for _, edge := range adjEdges[adjOffsets[i]:adjOffsets[i+1]] {
+			power := ClampRedstonePower(pi - edge.weight)
+			if power > powers[edge.to] {
+				powers[edge.to] = power
+				queue = append(queue, edge.to)
+			}
 		}
 	}
+	e.powerQueue = queue[:0]
 	return powers
 }
 
@@ -1040,106 +1151,109 @@ func RedstoneFullPowerConductor(pos cube.Pos, b Block, src BlockSource) bool {
 
 // compileEdges builds deterministic weighted edges between relayer-connected nodes.
 func (e *redstoneEngine) compileEdges(tx *Tx, nodes []redstoneNode) []redstoneEdge {
-	index := make(map[cube.Pos]int, len(nodes))
+	index := e.nodeIndex
+	if index == nil {
+		index = make(map[cube.Pos]int, len(nodes))
+		e.nodeIndex = index
+	} else {
+		clear(index)
+	}
 	for i, node := range nodes {
 		index[node.pos] = i
 	}
-	edges := make([]redstoneEdge, 0, len(nodes))
+	edges := e.edges[:0]
 	for i, node := range nodes {
-		b, loaded := tx.World().blockLoaded(node.pos)
-		if !loaded {
-			continue
-		}
-		relayer, ok := b.(RedstonePowerRelayer)
+		relayer, ok := node.b.(RedstonePowerRelayer)
 		if !ok {
 			continue
 		}
-		for _, neighbour := range e.redstoneRelayerNeighbourPositions(tx, node.pos, b) {
+		var lossCached int
+		lossLoaded := false
+		for _, neighbour := range e.redstoneRelayerNeighbourPositions(tx, node.pos, node.b) {
 			j, ok := index[neighbour]
 			if !ok {
 				continue
 			}
 			weight := 0
-			if neighbourBlock, ok := tx.World().blockLoaded(neighbour); ok {
-				if _, neighbourRelayer := neighbourBlock.(RedstonePowerRelayer); neighbourRelayer {
-					weight = max(relayer.RedstoneSignalLoss(node.pos, tx), 1)
+			if _, neighbourRelayer := nodes[j].b.(RedstonePowerRelayer); neighbourRelayer {
+				if !lossLoaded {
+					lossCached = max(relayer.RedstoneSignalLoss(node.pos, tx), 1)
+					lossLoaded = true
 				}
+				weight = lossCached
 			}
 			edges = append(edges, redstoneEdge{from: i, to: j, weight: weight})
 		}
 	}
 	slices.SortFunc(edges, compareRedstoneEdge)
+	e.edges = edges
 	return edges
 }
 
-// redstoneRelayerNeighbourPositions returns sorted relayer neighbours for b at pos.
+var sortedRelayerFaces = [6]cube.Face{
+	cube.FaceDown,
+	cube.FaceNorth,
+	cube.FaceWest,
+	cube.FaceEast,
+	cube.FaceSouth,
+	cube.FaceUp,
+}
+
+// redstoneRelayerNeighbourPositions returns sorted outgoing relayer neighbours for b at pos using an engine scratch buffer.
 func (e *redstoneEngine) redstoneRelayerNeighbourPositions(tx *Tx, pos cube.Pos, b Block) []cube.Pos {
 	if neighbourer, ok := b.(RedstonePowerRelayerNeighbourer); ok {
-		neighbours := slices.Clone(neighbourer.RedstoneRelayerNeighbours(pos, tx))
+		neighbours := append(e.scratchNeighbours[:0], neighbourer.RedstoneRelayerNeighbours(pos, tx)...)
 		slices.SortFunc(neighbours, compareBlockPos)
+		e.scratchNeighbours = neighbours
 		return neighbours
 	}
-	neighbours := make([]cube.Pos, 0, len(cube.Faces()))
-	e.redstoneRelayerNeighbours(tx, pos, func(neighbour cube.Pos) {
-		neighbours = append(neighbours, neighbour)
-	})
-	slices.SortFunc(neighbours, compareBlockPos)
+	neighbours := e.scratchNeighbours[:0]
+	r := tx.Range()
+	for _, face := range sortedRelayerFaces {
+		neighbour := pos.Side(face)
+		if !neighbour.OutOfBounds(r) {
+			neighbours = append(neighbours, neighbour)
+		}
+	}
+	e.scratchNeighbours = neighbours
 	return neighbours
 }
 
-// redstoneRelayerConnectedPositions returns relayers connected to pos in either direction. Graph membership must be
-// weakly connected so a one-way relayer, such as dust climbing glowstone, still compiles with its lower input path.
+// redstoneRelayerConnectedPositions returns sorted relayers connected to pos in either direction using an engine scratch buffer.
+// Graph membership must be weakly connected so a one-way relayer, such as dust climbing glowstone, still compiles with
+// its lower input path.
 func (e *redstoneEngine) redstoneRelayerConnectedPositions(tx *Tx, pos cube.Pos, b Block) []cube.Pos {
-	neighbours := e.redstoneRelayerNeighbourPositions(tx, pos, b)
-	seen := make(map[cube.Pos]struct{}, len(neighbours)+8)
-	for _, neighbour := range neighbours {
-		seen[neighbour] = struct{}{}
-	}
-	for _, candidate := range redstoneRelayerIncomingCandidates(pos, tx.Range()) {
-		if _, ok := seen[candidate]; ok {
-			continue
-		}
-		candidateBlock, ok := tx.World().blockLoaded(candidate)
-		if !ok {
-			continue
-		}
-		if _, ok := candidateBlock.(RedstonePowerRelayer); !ok {
-			continue
-		}
-		if slices.Contains(e.redstoneRelayerNeighbourPositions(tx, candidate, candidateBlock), pos) {
-			neighbours = append(neighbours, candidate)
-			seen[candidate] = struct{}{}
-		}
-	}
-	slices.SortFunc(neighbours, compareBlockPos)
-	return neighbours
-}
-
-// redstoneRelayerIncomingCandidates returns nearby positions that can point at pos with the built-in relayer geometry.
-func redstoneRelayerIncomingCandidates(pos cube.Pos, r cube.Range) []cube.Pos {
-	candidates := make([]cube.Pos, 0, 26)
+	out := e.scratchConnected[:0]
+	out = append(out, e.redstoneRelayerNeighbourPositions(tx, pos, b)...)
+	r := tx.Range()
+	w := tx.World()
 	for x := pos[0] - 1; x <= pos[0]+1; x++ {
 		for y := pos[1] - 1; y <= pos[1]+1; y++ {
 			for z := pos[2] - 1; z <= pos[2]+1; z++ {
 				candidate := cube.Pos{x, y, z}
-				if candidate == pos || candidate.OutOfBounds(r) {
+				if candidate == pos || candidate.OutOfBounds(r) || slices.Contains(out, candidate) {
 					continue
 				}
-				candidates = append(candidates, candidate)
+				candidateBlock, ok := w.blockLoaded(candidate)
+				if !ok {
+					continue
+				}
+				if _, ok := candidateBlock.(RedstonePowerRelayer); !ok {
+					continue
+				}
+				if neighbourer, ok := candidateBlock.(RedstonePowerRelayerNeighbourer); ok {
+					if slices.Contains(neighbourer.RedstoneRelayerNeighbours(candidate, tx), pos) {
+						out = append(out, candidate)
+					}
+				} else if redstoneManhattanDistance(candidate, pos) == 1 {
+					out = append(out, candidate)
+				}
 			}
 		}
 	}
-	return candidates
-}
-
-// redstoneRelayerNeighbours visits the six default adjacent relayer neighbours.
-func (e *redstoneEngine) redstoneRelayerNeighbours(tx *Tx, pos cube.Pos, f func(cube.Pos)) {
-	for _, face := range cube.Faces() {
-		neighbour := pos.Side(face)
-		if !neighbour.OutOfBounds(tx.Range()) {
-			f(neighbour)
-		}
-	}
+	slices.SortFunc(out, compareBlockPos)
+	e.scratchConnected = out
+	return out
 }
 
 // redstoneStepFace returns the dominant face direction from one relayer position to another.

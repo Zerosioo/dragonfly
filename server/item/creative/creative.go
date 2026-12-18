@@ -3,6 +3,7 @@ package creative
 import (
 	_ "embed"
 	"fmt"
+	_ "unsafe"
 
 	"github.com/df-mc/dragonfly/server/internal/nbtconv"
 	// The following four imports are essential for this package: They make sure this package is loaded after
@@ -53,6 +54,15 @@ func RegisterGroup(group Group) {
 // be accessible by players in-game who have creative mode enabled.
 func Items() []Item {
 	return creativeItemStacks
+}
+
+// creativeLists returns the underlying creative groups and items slices for read-only internal consumers.
+//
+// noinspection GoUnusedFunction
+//
+//lint:ignore U1000 Used via go:linkname from server/session.
+func creativeLists() ([]Group, []Item) {
+	return creativeGroups, creativeItemStacks
 }
 
 // RegisterItem registers an item as a creative item, exposing it in the creative inventory.
